@@ -69,13 +69,14 @@ def session_provider(data: SessionData):
     session has to be rebuilt from its operations, and a threshold operation needs the intensities, so
     that frame's volume is read once here and dropped again; only the boolean mask stays.
     """
-    from al_dvc.io.volume_io import FileVolumeProvider, load_volume
+    from al_dvc.io.volume_io import FileVolumeProvider, clean_load_options, load_volume
 
     from .mask_editor import MaskEditor
 
     paths: list[str] = []
     mask_paths: list[str | None] = []
     drawn: list = []
+    options: list[dict] = []
     for v in data.volumes:
         path = v.get("path")
         if not path or v.get("missing") or not Path(path).exists():
@@ -85,11 +86,13 @@ def session_provider(data: SessionData):
         if mask_file and not Path(mask_file).exists():
             raise FileNotFoundError(f"mask not found: {mask_file}")
         if mask is None and v.get("mask_ops"):
-            vol = load_volume(path)  # transient: the drawing replays on it, exactly as the GUI rebuilds a session
+            # transient: the drawing replays on it, exactly as the GUI rebuilds a session
+            vol = load_volume(path, **clean_load_options(v.get("options")))
             base = (np.asarray(load_volume(mask_file)) > 0) if mask_file else None
             mask = MaskEditor.from_dict(v["mask_ops"], base=base, volume=vol).mask
             del vol
         paths.append(path)
+        options.append(clean_load_options(v.get("options")))
         mask_paths.append(mask_file)
         drawn.append(mask)
     if len(paths) < 2:
@@ -100,6 +103,7 @@ def session_provider(data: SessionData):
         data.para.voi,
         mask_paths=mask_paths if any_mask else None,
         masks=drawn if any_mask else None,
+        load_kwargs=options,
     )
 
 

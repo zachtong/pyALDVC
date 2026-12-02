@@ -58,6 +58,7 @@ from al_dvc.io.session_serialize import (
     save_result_npz,
     write_npz,
 )
+from al_dvc.io.volume_io import clean_load_options
 
 from .app_state import AppState, RunState, VolumeEntry
 from .session_doc import (
@@ -106,7 +107,8 @@ class SessionData:
     missing), ``saved``, ``label``, ``uid``, ``mask`` (the composed mask, an array, or None), ``mask_path`` (a mask
     file to read, formats 1 and 2), ``mask_ops`` (format 1 drawings), ``missing``, ``how`` it was found
     (:mod:`al_dvc.io.session_paths`), ``changed`` (how the file at the saved place differs from the saved one),
-    ``shape`` (the saved size, when the file is the saved one) and ``ref`` (the saved reference).
+    ``shape`` (the saved size, when the file is the saved one), ``ref`` (the saved reference) and ``options``
+    (the reader options of the frame: which channel, time point or scene of its file it is).
     """
 
     volumes: list[dict[str, Any]]
@@ -183,9 +185,20 @@ def prepare_save(
     volumes = []
     for entry in state.volumes:
         dtype = entry.array.dtype if entry.array is not None else None
-        ref = session_paths.reference(entry.path, base, shape=entry.shape, dtype=dtype)
+        options = clean_load_options(entry.options)
+        # the saved size identifies the file when it is looked for again, and that check reads the header
+        # without options: a scene or renamed axes give another size, so none is saved for those
+        shape = None if ("scene" in options or "axes" in options) else entry.shape
+        ref = session_paths.reference(entry.path, base, shape=shape, dtype=dtype)
         volumes.append(
-            {**ref, "label": entry.label, "uid": entry.uid, "mask": None, "mask_source": _file_ref(entry.mask_path, base)}
+            {
+                **ref,
+                "label": entry.label,
+                "uid": entry.uid,
+                "options": options,
+                "mask": None,
+                "mask_source": _file_ref(entry.mask_path, base),
+            }
         )
     document = {
         "format": FORMAT_VERSION,
@@ -351,9 +364,10 @@ def _legacy_ref(saved: str, base: Path) -> dict:
     }
 
 
-def _volume(ref: dict, label: Any, uid: Any = None, mask=None, mask_ref=None, mask_ops=None) -> dict:
+def _volume(ref: dict, label: Any, uid: Any = None, mask=None, mask_ref=None, mask_ops=None, options=None) -> dict:
     return {
         "ref": ref,
+        "options": clean_load_options(options),
         "saved": ref["path"],
         "path": ref["path"],
         "label": str(label or ""),
@@ -442,7 +456,7 @@ def _bundle_volumes(doc: dict, where: str) -> tuple[list[dict], list[str | None]
         except ValueError as exc:
             raise SessionError(f"{where}: {exc}") from exc
         key, mask_ref = _check_mask_entry(v.get("mask"), k, where)
-        volumes.append(_volume(ref, v.get("label"), uid=v.get("uid"), mask_ref=mask_ref))
+        volumes.append(_volume(ref, v.get("label"), uid=v.get("uid"), mask_ref=mask_ref, options=v.get("options")))
         keys.append(key)
     return volumes, keys
 
@@ -601,15 +615,15 @@ def locate_missing(data: SessionData, folder: str | os.PathLike) -> list[str]:
 # ---------------------------------------------------------------------------- applying
 def _rebuild_drawn_masks(state: AppState) -> None:
     """Re-apply the drawing operations of a format 1 session (on top of its mask file, when there is one)."""
-    from .mask_editor import MaskEditor
+    from .mask_editor import COMPUTED_SHAPES, MaskEditor
 
     for entry in state.volumes:
         if not entry.mask_ops:
             continue
         try:
             base = entry.load_mask() if entry.mask_path else None
-            threshold = any(o.get("shape") == "threshold" for o in (entry.mask_ops or {}).get("ops", []))
-            entry.mask = MaskEditor.from_dict(entry.mask_ops, base=base, volume=entry.load() if threshold else None).mask
+            computed = any(o.get("shape") in COMPUTED_SHAPES for o in (entry.mask_ops or {}).get("ops", []))
+            entry.mask = MaskEditor.from_dict(entry.mask_ops, base=base, volume=entry.load() if computed else None).mask
         except Exception as exc:
             state.log(f"{entry.name}: drawn mask could not be rebuilt ({exc})", "warning")
             entry.mask_ops = None
@@ -630,6 +644,7 @@ def _entries(data: SessionData) -> list[VolumeEntry]:
                 uid=uid,
                 header_shape=v.get("shape"),
                 missing=bool(v["missing"]),
+                options=clean_load_options(v.get("options")),
             )
         )
     return out

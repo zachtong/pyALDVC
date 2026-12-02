@@ -4,9 +4,124 @@ All notable changes to pyALDVC are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-02
+
+### Added
+- **Files that hold more than one volume.** `load_volume(path, channel=, time=, scene=)` reads one
+  channel, time point or scene (counted from 0), and `inspect_volume(path)` tells from the header what a
+  file holds: its axes, the channels and their names, the time points, the voxel size it records.
+  ImageJ hyperstacks and OME-TIFF are read with the axes they record, and only the pages of the selected
+  channel and time point are decoded; HDF5 and MATLAB v7.3 files read one hyperslab; a large `.npy` is
+  memory-mapped. An array that does not name its axes has its channel axis guessed from the shape
+  (`axes="TZCYX"` overrides), and a MATLAB cell array of volumes is a time series. `FileVolumeProvider`
+  takes one set of reader options per volume, so the time points of one file can be the frames of a
+  sequence; in the application every frame carries its options, through a run, a session and a batch.
+- **Import dialog.** Adding a file that holds several channels, time points or scenes, or whose axes had
+  to be guessed, opens a dialog that says what the file holds and shows a slice of what the choice reads.
+  It asks for the channel, the scene and the time points (one, or every time point as a frame: one
+  time-lapse file becomes the sequence), lets the axis letters be corrected (a z-stack saved as a time
+  series is one click) and offers the voxel size the file records for the parameters. The other files
+  added with it can take the same choice. A plain stack is added as before, without a dialog; so is every
+  file when there is no display. The volume list shows which channel and time point a frame is
+  (`scan.czi [C2 T5]`) and keeps the time points of a file in order when it is sorted.
+- **Microscope formats.** Imaris `.ims` (through h5py, nothing to install), Nikon `.nd2`, Zeiss `.czi`,
+  Leica `.lif`, Olympus `.oib` / `.oif` / `.oir` are read with their channel names, voxel size and scenes
+  (LIF images, CZI scenes, ND2 positions, tiles), one chosen volume at a time except `.oir`.
+  `pip install "al-dvc[microscopy]"` installs the readers (`nd2`, `czifile`, `liffile`, `oiffile`,
+  `oirfile`, all BSD, and `hdf5plugin` for LZ4-compressed Imaris files); a missing one is named when such
+  a file is opened. `.czi` and `.oir` need Python 3.12 or newer. Each reader was run on public sample
+  files of its format (`tests/test_vendor_readers.py` lists them; the tests that need them skip without
+  `AL_DVC_SAMPLE_DIR`). Not verified for lack of a sample: an `.nd2` with both a z-stack and several
+  channels, an `.oir` with a channel axis, a microscope-written `.oif`, Airyscan and pyramid `.czi`.
+- **A MATLAB cell array of volumes is described as a time series.** `inspect_volume` reads the count and
+  the size of the volumes from a v7.3 file's header; a v5 file has to be read for that
+  (`inspect_volume(path, deep=True)`, which the import dialog does), so FIDVC's `vol{1}`, `vol{2}` open in
+  the import dialog like any time-lapse file.
+- **Automatic mask of the regions that cannot be tracked.** The mask toolbar's automatic-mask button opens
+  a tool window. Its new search finds the regions without texture -- a void or an inclusion among the
+  beads, a bright but uniform inclusion, a destroyed zone -- from the local texture energy, not from the
+  grey value, and proposes every one it finds: they are drawn on the slices (red: to be excluded, amber:
+  kept), a click on a region or on its row switches it, and a picture of every region seen along z leads
+  to each. *Apply to the mask* adds one undoable operation; it stores its settings and a voxel inside each
+  chosen region, so a session rebuilds it exactly. A sensitivity slider redraws the regions in about a
+  second without reading the volume again; a confocal stack that gets darker with depth can have its
+  slices evened out first. The search runs in the background and can be cancelled: on a 1024 x 1024 x 100
+  stack it takes 3 to 4 s and about 0.5 GB on top of the volume. The intensity threshold the button ran
+  before is the window's second search, with its two clean-ups now optional.
+- **`al_dvc.mask`.** `texture_candidates(volume, voxel_size, params)` returns a label volume of the
+  candidate regions and one `Region` per label (size, bounding box, a seed voxel, whether it touches the
+  border, dark or flat, whether it is suggested); `result.mask(exclude)` is the mask without them, and
+  `regions_at(labels, seeds)` finds the regions again in a replay. `texture_field` (the pass over the
+  volume) and `segment_field` (the regions for a sensitivity) are the two halves. Any dtype, anisotropic
+  voxels, NaN, memory-mapped volumes; memory bounded by slabs, not by the size of the volume.
+  `reports/texture_mask.pdf` (`scripts/make_texture_mask_report.py`) shows it on synthetic phantoms: a
+  spherical void among sparse beads is found with Dice 0.94 and a mean boundary error of 1.4 voxels, where
+  the intensity threshold keeps 0.1 % of the material; fully textured volumes give no region at any
+  sensitivity. Limits it states: a region must be about one analysis scale across (about five bead
+  spacings for sparse beads), two regions closer than the scale join, a patch with a fifth of the beads
+  is taken for a void, depth attenuation needs the slice normalisation. Not yet tried on real data.
+- **Teaching the automatic mask by painting.** In the automatic-mask window, *Leave out* and *Keep* brushes
+  paint strokes on the slices; every stroke trains a classifier on the strokes so far and the candidate
+  regions follow, for the cases the texture criterion cannot decide: two textures of the same energy and
+  different grey value, a textureless inclusion to keep, a weakly textured zone. The classifier is written
+  here (`al_dvc.mask.forest`: extremely randomised trees, a class-balanced subset per tree, numba kernels
+  with plain references that build the same forest bit for bit; no new dependency) and works on the blocks
+  of the texture field with eleven features per block, within a 400 MB feature budget. A textureless region
+  the texture search finds itself keeps the search's outline and the strokes on it decide whether it is
+  left out: learnt from strokes, a void's outline moved with the strokes (Dice 0.78 to 0.92 over ten
+  strokes, against 0.925 for the search), taken whole it does not. On a two-texture phantom the search
+  finds nothing and three strokes find the region with Dice 0.976. At 100 x 1024 x 1024 the window spends
+  20 to 40 ms per stroke, the regions follow in 1.1 to 1.7 s (2.5 s for the first stroke, which measures
+  the texture). The strokes are stored in the mask operation, so a session replays them exactly.
+  `al_dvc.mask.painted.painted_candidates(volume, strokes=...)` does the same from a script;
+  `reports/painted_mask.pdf` (`scripts/make_painted_mask_report.py`) shows the cases, the choice of the
+  search's outline, the classifier, the memory rule and the timings. `TextureField` keeps the block energy
+  (`block_energy`) the features are made from.
+- **Zoom and pan on the slices.** The wheel zooms about the pointer, the middle button drags, a double
+  middle click or the new *Fit* button shows the whole slices. The three planes share one view box. Only
+  the visible part of a slice is drawn, so a close view shows every voxel instead of a decimated picture;
+  the mask, the candidate regions and the drawing tools follow the zoom.
+
+### Changed
+- **A volume is no longer picked out of a file without a word.** A 4-D array used to be reduced to the
+  first entry of its first or last axis when that axis had 1, 3 or 4 entries, silently, and anything
+  else was an error. The first channel and time point are still the default, and the log now says once
+  per file which was taken; two channels, `ZCYX` order and five axes are read. A colour (RGB) TIFF stack
+  is read as its luminance, as slice folders always were; it used to give the red sample.
+- **MATLAB v7.3 files** are read one variable at a time (every variable used to be loaded to pick one),
+  and a v7.3 cell array (`vol{1}`) is read; it used to fail.
+- **The default sub-voxel interpolation is the cubic B-spline** (`interp_method="bspline"`, was `"cubic"`).
+  The deformed volume is sampled through its pre-filtered B-spline coefficients, which costs one more
+  float32 array of the deformed volume (4 bytes per voxel; `memory_model` and the memory line of the GUI
+  count it). `interp_method="cubic"` is the Keys cubic convolution of the MATLAB ALDVC, as before. A saved
+  session or a configuration that names its interpolation keeps it; one that does not now gets the B-spline.
 
 ### Fixed
+- **Manual colour range of a nearly uniform field.** Switching the post-processing window from the automatic
+  to the manual range copied the limits into boxes with four decimals; a strain field uniform to 1e-5 (limits
+  0.009957 and 0.010005) became 0.0100 to 0.0100. The boxes now take as many decimals as the span needs.
+- **A field computed at a node step of 1 voxel looked like one flat colour.** The node grid on the slices drew a
+  line at every voxel and covered the field; only the edges of the region showed its colours. The grid is now
+  drawn only where its lines are at least 5 pixels apart on screen, and the status line says when it is
+  hidden; zoomed in far enough, it comes back. The computation itself was right at every step.
+- **It was easy to draw the region of interest on the wrong frame.** Drawing goes to the frame on screen, and
+  a mask on a deformed frame only hides that frame's voxels from the correlation; the region of interest is
+  the mask of frame 0. The mask toolbar now says which frame a drawing goes to, in the warning colour when it
+  is not the reference.
+- **The 3-D view did not start in the portable Windows version 1.2.1** ("pyvista not available: Cannot import
+  name 'vtkImageEllipsoidSource' from 'vtkmodules.vtkImagingSources'"). pyvista 0.48 imports most VTK modules
+  on the first use of one of their classes; the bundle collected only the modules one test scene loaded and
+  lacked 33 of the 49 pyvista may load. The build now imports every module of pyvista's own list
+  (`pyvista._vtk`) when it collects them (67 VTK modules instead of 26). The self-test treated pyvista as
+  optional and reported the failure as passed, so the release check let the bundle through: pyvista is a
+  required dependency, and the self-test now fails when it cannot be imported or when any of those modules
+  is missing. The pip installation was not affected.
+- **Automatic mask (intensity threshold).** Its result was matched to the frame by its row, so a frame
+  removed or reordered while it was computed could receive another frame's mask; it is now matched by the
+  frame's identity. A shape could be drawn while it was computed and was then lost under the result; the
+  slices refuse to start one until it is done. Undoing an operation after two computed ones (threshold,
+  texture) computed the earlier one again on the UI thread; three computed regions are now kept for
+  replays. The stage names it shows are translated.
 - **CI aborted at exit on Python 3.10 with PySide6 6.12.0.** Every test passed, then the process stopped with
   "Fatal Python error: none_dealloc: deallocating None" while Python shut down. PySide6 6.12.0 releases
   `None` once too often; on Python 3.10 and 3.11, where `None` is not yet immortal, a process that switched

@@ -15,10 +15,11 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEventLoop, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QFileDialog,
     QHBoxLayout,
@@ -34,13 +35,17 @@ from PySide6.QtWidgets import (
 )
 
 from ..app_state import AppState, lexical_key, natural_key, size_text
+from ..import_plan import file_voxel_size, frame_options
 from ..mask_editor import mask_coverage as _coverage
 from ..settings_store import gui_settings
 from ..theme import current_colors
 from ..theme_manager import connect_theme
 from ..widgets import headless
 
-VOLUME_FILTER = "Volumes (*.tif *.tiff *.mat *.npy *.npz *.h5 *.hdf5 *.nii *.nii.gz *.nrrd);;All files (*)"
+VOLUME_FILTER = (
+    "Volumes (*.tif *.tiff *.mat *.npy *.npz *.h5 *.hdf5 *.nii *.nii.gz *.nrrd "
+    "*.ims *.nd2 *.czi *.lif *.oib *.oif *.oir);;All files (*)"
+)
 COLUMNS = ("thumb", "index", "name", "shape", "region")
 THUMB_SIZE = 44  # px, middle XY slice of a loaded volume
 NATURAL_SORT_KEY = "ui/natural_sort"
@@ -115,10 +120,16 @@ class VolumePanel(QWidget):
     """Frames of the sequence (files or arrays) with their optional masks."""
 
     session_dropped = Signal(str)  # a session file (.aldvc) was dropped here: the window opens it
+    _inspected = Signal(int, object)  # (request, [layout or None or the error, one per file]), from the reading thread
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._state = state
+        # asks which volumes of a file become frames: (path, layout, other files) -> (ImportChoice, layout) or
+        # None to cancel. None here means the import dialog, and the reader's defaults without a display.
+        self.import_chooser = None
+        self._inspect_seq = 0
+        self._importing = False
         self._list = _VolumeTable(0, len(COLUMNS))
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -262,17 +273,34 @@ class VolumePanel(QWidget):
                 "warning",
             )
             return 0
+        plan = self._plan_import(sorted(kept, key=self.sort_key()))
+        if plan is None:  # cancelled in the import dialog: nothing changes, not even a sequence to be replaced
+            return 0
+        paths, options, calibration = plan
         if replace and self._state.volumes:
             n_old = len(self._state.volumes)
             self._state.clear_volumes()
             if self._state.volumes:  # locked by a run
                 return 0
             self._state.log(self.tr("The previous {n} volume(s) were replaced.").format(n=n_old))
-        self._state.add_volume_paths(sorted(kept, key=self.sort_key()))
+        self._state.add_volume_paths(paths, options)
         kind = _kind(Path(kept[0]))
-        self._state.log(
-            self.tr("{n} {kind} volume(s) added").format(n=len(kept), kind=self.tr("slice-folder") if kind == "dir" else kind)
-        )
+        if len(paths) != len(kept):
+            self._state.log(
+                self.tr("{n} frame(s) added from {files} {kind} file(s)").format(n=len(paths), files=len(kept), kind=kind)
+            )
+        else:
+            self._state.log(
+                self.tr("{n} {kind} volume(s) added").format(n=len(kept), kind=self.tr("slice-folder") if kind == "dir" else kind)
+            )
+        if calibration is not None:
+            size, unit = calibration
+            self._state.set_params(voxel_size=size, units=unit)
+            self._state.log(
+                self.tr("Voxel size taken from the file: {size} {unit} (x, y, z)").format(
+                    size=" \u00d7 ".join(f"{s:g}" for s in size), unit=unit
+                )
+            )
         if skipped:
             self._state.log(
                 self.tr("Skipped {n} file(s) of other types: {types}").format(
@@ -280,7 +308,128 @@ class VolumePanel(QWidget):
                 ),
                 "warning",
             )
-        return len(kept)
+        return len(paths)
+
+    # ------------------------------------------------------------------ files that hold several volumes
+    def _plan_import(self, paths: list[str]):
+        """``(paths, options, calibration)`` of the frames ``paths`` give, or ``None`` when the user cancelled.
+
+        A file that holds one volume is a frame, as ever. For one that holds several (channels, time points,
+        scenes) or whose axes were guessed, the user is asked which; a time series in one file can become one
+        frame per time point, so ``paths`` may repeat a file. ``calibration`` is the voxel size and unit to
+        copy into the parameters, when the user asked for the file's. Without a display the reader's defaults
+        are taken and no header is read here.
+        """
+        from al_dvc.io.layout import VolumeLayout
+
+        chooser = self.import_chooser or (None if headless() else self._ask_import)
+        if chooser is None or self._importing:
+            return paths, None, None
+        self._importing = True
+        try:
+            out_paths: list[str] = []
+            out_options: list[dict] = []
+            calibration = None
+            choice = None
+            asked = 0  # files gone through one by one
+            for i, path in enumerate(paths):
+                if choice is not None and choice.apply_to_all:
+                    break
+                asked = i + 1
+                layout = self._inspect([(path, {})])[0]
+                if not isinstance(layout, VolumeLayout) or not layout.needs_choice:
+                    if i == 0:  # a plain stack: so are the files that came with it
+                        return paths, None, None
+                    out_paths.append(path)
+                    out_options.append({})
+                    continue
+                answer = chooser(path, layout, len(paths) - i - 1)
+                if answer is None:
+                    return None
+                choice, layout = answer
+                if choice.use_voxel_size and calibration is None:
+                    calibration = file_voxel_size(layout)
+                for options in frame_options(layout, choice):
+                    out_paths.append(path)
+                    out_options.append(options)
+            if asked < len(paths):  # the others take the choice made for the last file asked about
+                out_paths, out_options = self._extend_with(paths[asked:], choice, out_paths, out_options)
+            return out_paths, out_options, calibration
+        finally:
+            self._importing = False
+
+    def _extend_with(self, rest: list[str], choice, out_paths: list[str], out_options: list[dict]):
+        """The frames of the files that take the choice made for an earlier one."""
+        from al_dvc.io.layout import VolumeLayout
+
+        base = {k: v for k, v in (("scene", choice.scene), ("axes", choice.axes)) if v is not None}
+        if choice.all_times:  # how many time points each file has is in its header
+            layouts = self._inspect([(p, base) for p in rest])
+        else:
+            layouts = [None] * len(rest)
+        for path, layout in zip(rest, layouts):
+            if isinstance(layout, VolumeLayout):
+                frames = frame_options(layout, choice)
+            else:  # not read here: the same options as the file the choice was made on
+                frames = [{**base, **{k: v for k, v in (("channel", choice.channel), ("time", choice.time)) if v is not None}}]
+            for options in frames:
+                out_paths.append(path)
+                out_options.append(options)
+        return out_paths, out_options
+
+    def _inspect(self, todo: list[tuple[str, dict]]) -> list:
+        """Header descriptions of ``todo`` (path, reader options), read on a thread while the window stays alive.
+
+        One entry per file: the layout, ``None`` when only reading the file can tell, or the error. A cloud
+        drive downloads a file on its first byte, which is why this never runs on the UI thread.
+        """
+        import contextlib
+        import threading
+
+        from al_dvc.io.volume_io import inspect_volume
+
+        self._inspect_seq += 1
+        request = self._inspect_seq
+        box: dict = {}
+
+        def body() -> None:
+            found = []
+            for path, options in todo:
+                try:
+                    # deep: a MATLAB v5 cell array (FIDVC's vol{1}, vol{2}) says how many volumes it holds only once read
+                    found.append(inspect_volume(path, scene=options.get("scene"), axes=options.get("axes"), deep=True))
+                except Exception as exc:  # an unreadable file is reported when it is loaded
+                    found.append(exc)
+            with contextlib.suppress(RuntimeError):  # the panel went away while a file was downloaded
+                self._inspected.emit(request, found)
+
+        loop = QEventLoop(self)
+
+        def receive(seq: int, found) -> None:
+            if seq == request:
+                box["found"] = found
+                loop.quit()
+
+        self._inspected.connect(receive)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.setEnabled(False)
+        try:
+            threading.Thread(target=body, name="pyaldvc-inspect", daemon=True).start()
+            loop.exec()
+        finally:
+            self.setEnabled(True)
+            QApplication.restoreOverrideCursor()
+            self._inspected.disconnect(receive)
+        return box.get("found", [None] * len(todo))
+
+    def _ask_import(self, path: str, layout, remaining: int):
+        """The import dialog for one file: ``(choice, layout)`` or ``None`` when it was cancelled."""
+        from ..dialogs.import_dialog import ImportDialog
+
+        dialog = ImportDialog(path, layout, remaining, self.window())
+        if dialog.exec() != ImportDialog.DialogCode.Accepted:
+            return None
+        return dialog.choice(), dialog.layout_chosen
 
     # ------------------------------------------------------------------ actions
     def _on_natural_sort(self, natural: bool) -> None:
@@ -405,7 +554,7 @@ class VolumePanel(QWidget):
         self._list.blockSignals(True)
         self._list.setRowCount(len(self._state.volumes))
         for i, entry in enumerate(self._state.volumes):
-            name = Path(entry.path).name if entry.path else entry.name
+            name = entry.name  # the file name, with the channel and time point for a file that holds several
             if entry.missing:
                 name = FLAG + " " + name
             size, size_tip = self._size_cell(entry, i in differs, ref)
@@ -453,7 +602,7 @@ class VolumePanel(QWidget):
         parts = [self.tr("{n} frames").format(n=n)]
         if 0 <= row < n:
             entry = self._state.volumes[row]
-            text = Path(entry.path).name if entry.path else entry.name
+            text = entry.name
             if entry.shape is not None:
                 text += f": {size_text(entry.shape)}"
             if entry.array is not None:

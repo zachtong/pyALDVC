@@ -716,6 +716,7 @@ class MainWindow(QMainWindow):
         if post is not None and hasattr(post, "analysis"):
             jobs.append(("statistics", post.analysis.is_running, post.analysis.cancel))
         jobs.append(("automatic mask", self.state.auto_mask_thread_running, self.state.cancel_auto_mask))
+        jobs.append(("mask search", self.state.finder.thread_running, self.state.finder.cancel))
         jobs.append(("saving the mask", self.state.save_mask_thread_running, lambda: None))  # a write finishes its file
         jobs.append(("recording", self.view3d.recording, self.view3d.cancel_recording))
         jobs.append(("session", lambda: self.sessions.busy, lambda: None))  # a session file is finished, never cut

@@ -474,3 +474,30 @@ def test_a_failed_save_attaches_nothing(qapp, pair, tmp_path):
     assert events == ["started", "failed"] and not state.save_mask_running()
     assert state.volumes[0].mask_path is None
     window.close()
+
+
+def test_the_toolbar_says_which_frame_a_drawing_goes_to(qapp):
+    """Users took the frame on screen for the reference and drew the region of interest on a deformed frame."""
+    from al_dvc.gui.app import MainWindow
+    from al_dvc.gui.theme import current_colors
+
+    window = MainWindow()
+    window.show()
+    tools = window.viewer.mask_tools
+    assert not tools.drawing_on.isVisibleTo(tools)  # nothing loaded
+    vol = np.zeros((8, 10, 12), np.float32)
+    window.state.set_volume_arrays([vol, vol, vol], ["ref", "def1", "def2"])
+    qapp.processEvents()
+    text = tools.drawing_on.text()
+    assert "frame 0" in text and "ref" in text and "region of interest of the analysis" in text
+    window.state.set_current_frame(2)
+    text = tools.drawing_on.text()
+    assert "frame 2" in text and "def2" in text and "not the reference" in text
+    assert current_colors().WARNING.lower() in tools.drawing_on.styleSheet().lower()
+    tools.target.setCurrentIndex(1)  # all frames
+    assert "every frame" in tools.drawing_on.text()
+    tools.target.setCurrentIndex(0)
+    window.state.set_current_frame(0)
+    assert current_colors().WARNING.lower() not in tools.drawing_on.styleSheet().lower()
+    window.state.dirty = False
+    window.close()

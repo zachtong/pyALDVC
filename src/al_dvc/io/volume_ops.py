@@ -376,7 +376,7 @@ class ListVolumeProvider:
 def memory_model(
     shape: tuple[int, int, int],
     gradient_mode: str = "stored",
-    interp_method: str = "cubic",
+    interp_method: str = "bspline",  # the DVCPara default
     masked: bool = False,
     n_volumes: int = 2,
 ) -> dict[str, float]:

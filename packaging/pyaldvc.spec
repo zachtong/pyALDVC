@@ -107,12 +107,22 @@ hiddenimports = [
 
 
 def _vtk_modules_in_use():
-    """VTK / pyvista modules loaded by importing pyvista, pyvistaqt and rendering one scene.
+    """VTK / pyvista modules loaded by importing pyvista, pyvistaqt, rendering one scene, and importing every
+    module of pyvista's lazy-import tables.
 
     pyvista imports most ``vtkmodules.*`` lazily, so a static analysis collects
     only a handful and the frozen import fails; collecting every VTK module
     would add hundreds of MB. Importing the real thing in the build
     environment gives the exact list for the installed versions.
+
+    The scene alone is not enough: pyvista >= 0.45 imports a VTK module on the
+    first use of one of its classes, and a class the scene does not use is
+    missed. The bundle of 1.2.1 lacked 33 such modules (vtkImagingSources
+    among them) and its 3-D tab could not start. pyvista lists them in
+    ``pyvista._vtk`` (the tables below, the same as
+    ``al_dvc.gui.view3d_scene._PYVISTA_TABLES``); importing them all in the
+    probe puts them, and what they import, in the list. The bundle's self-test
+    imports them again (``al_dvc.gui.view3d_scene.missing_vtk_modules``).
     """
     import subprocess
     import sys
@@ -126,6 +136,10 @@ def _vtk_modules_in_use():
         "c = pv.PolyData(np.zeros((2, 3))); c['vec'] = np.ones((2, 3)); c['mag'] = np.ones(2); "
         "pl.add_mesh(c.glyph(orient='vec', scale='mag', factor=1.0)); pl.add_scalar_bar(title='f'); pl.add_axes(); "
         "pl.view_isometric(); pl.screenshot(None, return_img=True); pl.close(); "
+        "import importlib, pyvista._vtk as L; lazy = set(); "
+        "[lazy.update(getattr(L, t, {}) or {}) for t in ('_CORE_MODULES', '_PLOTTING_MODULES', '_OPENGL_MODULES')]; "
+        "lazy.update((getattr(L, '_VTK_CLASS_TO_MODULE', {}) or {}).values()); "
+        "[importlib.import_module('vtkmodules.' + n) for n in sorted(lazy) if str(n).startswith('vtk')]; "
         "print(json.dumps(sorted(m for m in sys.modules if m.startswith(('vtkmodules', 'pyvista', 'pyvistaqt', 'scooby', 'pooch')))))"
     )
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=600)
@@ -133,6 +147,7 @@ def _vtk_modules_in_use():
 
     modules = json.loads(out.stdout.strip().splitlines()[-1])
     assert any(m.startswith("vtkmodules.vtkRendering") for m in modules), "probe did not load VTK rendering modules"
+    assert "vtkmodules.vtkImagingSources" in modules, "probe did not load pyvista's lazily imported VTK modules"
     return modules
 
 

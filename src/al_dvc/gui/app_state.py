@@ -28,6 +28,7 @@ from al_dvc.core.config import DVCPara, dvcpara_default
 from al_dvc.core.data_structures import PipelineResult, VOIRange, voi_from_mask
 
 from .mask_editor import FULL_BASE, MaskEditor, MaskOp, ThresholdCancelled, threshold_region
+from .mask_finder import MaskFinder
 
 logger = logging.getLogger(__name__)
 _NUMBER = re.compile(r"(\d+)")
@@ -88,6 +89,9 @@ class VolumeEntry:
     header_shape: tuple[int, int, int] | None = None  # the file's size, read from its header when it was added
     shape_pending: bool = False  # the header is being read, off the UI thread
     missing: bool = False  # a session referred to this file and it was not found (cleared once it is read)
+    # which volume of the file this frame is, and how the file is read: load_volume's options (channel, time,
+    # scene, axes, mat_key, matlab_order). Empty for a file that holds one volume.
+    options: dict = field(default_factory=dict)
 
     @property
     def shape(self) -> tuple[int, int, int] | None:
@@ -102,7 +106,7 @@ class VolumeEntry:
                 raise ValueError("volume entry has neither a file nor an array")
             from al_dvc.io.volume_io import load_volume
 
-            arr = load_volume(self.path)  # bind locally first: a release must not blank a live read
+            arr = load_volume(self.path, **self.options)  # bind locally first: a release must not blank a live read
             self.array = arr
             self.missing = False
             self.header_shape = tuple(int(s) for s in arr.shape)  # type: ignore[assignment]  # known after a release
@@ -135,7 +139,34 @@ class VolumeEntry:
 
     @property
     def name(self) -> str:
-        return self.label or (Path(self.path).name if self.path else "array")
+        """The label, else the file name with the channel and time point this frame is (counted from 1)."""
+        if self.label or not self.path:
+            return self.label or "array"
+        return Path(self.path).name + selection_suffix(self.options)
+
+
+def frame_order(entry: VolumeEntry, key) -> tuple:
+    """Sort key of a frame: its file name under ``key``, then the scene, channel and time point it is of that
+    file, as numbers -- the time points of one file stay in time order whatever the name ordering is."""
+    options = entry.options or {}
+    name = Path(entry.path).name if entry.path and not entry.label else entry.name
+    return (key(name), *(int(options.get(k) or 0) for k in ("scene", "channel", "time")))
+
+
+def selection_suffix(options: dict | None) -> str:
+    """ " [C2 T5]" for the channel and time point named in a frame's reader options; "" when none is.
+
+    Indices are shown from 1, as a microscope's software counts them. The letters are the axis letters of
+    the file formats (C, T, S for a scene) and are not translated.
+    """
+    options = options or {}
+    parts = []
+    for key, letter in (("scene", "S"), ("channel", "C"), ("time", "T")):
+        value = options.get(key)
+        if value is None:
+            continue
+        parts.append("luminance" if key == "channel" and int(value) < 0 else f"{letter}{int(value) + 1}")
+    return f" [{' '.join(parts)}]" if parts else ""
 
 
 def write_mask_file(path: str | Path, mask) -> Path:
@@ -180,11 +211,12 @@ class AutoMaskWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, volume, op: MaskOp, frame: int, parent=None) -> None:
+    def __init__(self, volume, op: MaskOp, frame: int, parent=None, uid: str = "") -> None:
         super().__init__(parent)
         self._volume = volume
         self.op = op
         self.frame = int(frame)
+        self.uid = str(uid)  # identity of the frame: its row may hold another volume when the job ends
         self._stop = False
 
     def cancel(self) -> None:
@@ -294,6 +326,8 @@ class AppState(QObject):
         self._shape_batch_seq = 0
         self._shape_read.connect(self._on_shape_read, Qt.ConnectionType.QueuedConnection)
         self._shape_batch_done.connect(self._on_shape_batch_done, Qt.ConnectionType.QueuedConnection)
+        # the search for regions that cannot be tracked, and the candidates the user chooses among
+        self.finder = MaskFinder(self)
 
     # ------------------------------------------------------------------ volumes
     @property
@@ -316,10 +350,19 @@ class AppState(QObject):
     def mark_clean(self) -> None:
         self.dirty = False
 
-    def add_volume_paths(self, paths: list[str]) -> None:
+    def add_volume_paths(self, paths: list[str], options: dict | list[dict | None] | None = None) -> None:
+        """Append one frame per path. ``options`` are the reader options of the frames (which channel, time
+        point or scene of the file, see :func:`al_dvc.io.load_volume`): one dict for all, or one per path --
+        the same path may come several times, once per time point."""
         if not paths or self._locked("add volumes"):
             return
-        added = [VolumeEntry(path=str(p)) for p in paths]
+        if options is None or isinstance(options, dict):
+            options = [options] * len(paths)
+        if len(options) != len(paths):
+            raise ValueError(f"{len(options)} option sets for {len(paths)} volumes")
+        from al_dvc.io.volume_io import clean_load_options
+
+        added = [VolumeEntry(path=str(p), options=clean_load_options(o)) for p, o in zip(paths, options)]
         self.volumes.extend(added)
         self._sequence_changed()
         self.volumes_changed.emit()
@@ -376,7 +419,7 @@ class AppState(QObject):
         if len(self.volumes) < 2 or self._locked("sort volumes"):
             return
         key = natural_key if natural else lexical_key
-        order = sorted(range(len(self.volumes)), key=lambda i: key(self.volumes[i].name))
+        order = sorted(range(len(self.volumes)), key=lambda i: frame_order(self.volumes[i], key))
         if order == list(range(len(self.volumes))):
             return
         current = self.volumes[self.current_frame] if self.current_frame < len(self.volumes) else None
@@ -482,7 +525,7 @@ class AppState(QObject):
         self._shape_batch_seq += 1
         batch = self._shape_batch_seq
         uids = [e.uid for e in entries]
-        todo = [(e.uid, str(e.path)) for e in entries if e.path and e.shape is None]
+        todo = [(e.uid, str(e.path), dict(e.options)) for e in entries if e.path and e.shape is None]
         if not todo:
             self.shape_check_finished.emit(uids)
             return batch
@@ -494,16 +537,16 @@ class AppState(QObject):
         threading.Thread(target=self._read_shapes, args=(batch, todo), name=f"pyaldvc-sizes-{batch}", daemon=True).start()
         return batch
 
-    def _read_shapes(self, batch: int, todo: list[tuple[str, str]]) -> None:
+    def _read_shapes(self, batch: int, todo: list[tuple[str, str, dict]]) -> None:
         """Thread body: one header after another; the results are queued to the UI thread. The batch always
         ends, so no row is left waiting whatever happens here."""
         from al_dvc.io import volume_io
 
         try:
-            for uid, path in todo:
+            for uid, path, options in todo:
                 t0 = time.perf_counter()
                 try:
-                    shape = volume_io.read_volume_shape(path)
+                    shape = volume_io.read_volume_shape(path, **options)
                 except Exception as exc:  # a missing or unreadable file: the size stays unknown, the load says why
                     logger.debug("size of %s not read: %s", path, exc)
                     shape = None
@@ -646,6 +689,10 @@ class AppState(QObject):
         self._mask_changed()
         self.mask_changed.emit()
 
+    def push_mask(self) -> None:
+        """Publish the editor's mask after an operation applied to it directly (see :meth:`_push_mask`)."""
+        self._push_mask()
+
     def copy_mask_to_all_frames(self) -> bool:
         """Give every frame a copy of the current frame's mask (explicit, reversible with :meth:`undo_mask`)."""
         mask = self.current_mask()
@@ -707,7 +754,7 @@ class AppState(QObject):
         if op.shape != "threshold":
             raise ValueError(f"the automatic mask is a threshold operation, got {op.shape!r}")
         frame = int(self.current_frame)
-        worker = AutoMaskWorker(self.volume_array(frame), op, frame, parent=self)
+        worker = AutoMaskWorker(self.volume_array(frame), op, frame, parent=self, uid=self.volumes[frame].uid)
         worker.finished_region.connect(lambda region, w=worker: self._auto_mask_done(w, region))
         worker.failed.connect(lambda message, w=worker: self._auto_mask_ended(w, "failed", message))
         worker.cancelled.connect(lambda w=worker: self._auto_mask_ended(w, "cancelled"))
@@ -725,7 +772,9 @@ class AppState(QObject):
         if worker is not getattr(self, "_auto_mask", None):
             return  # a job that was replaced; its result is nobody's
         shape = self.volume_shape()
-        if worker.frame != self.current_frame or shape is None or tuple(region.shape) != tuple(shape):
+        current = self.volumes[self.current_frame].uid if self.current_frame < len(self.volumes) else None
+        # by identity: after a removal or a reordering the same row can hold another volume of the same size
+        if worker.uid != current or shape is None or tuple(region.shape) != tuple(shape):
             self.log("Automatic mask discarded: the frame changed while it was being computed", "warning")
             self._auto_mask_ended(worker, "cancelled")
             return
@@ -1124,6 +1173,7 @@ class AppState(QObject):
         self.run_state = RunState.IDLE
         self.mask_editor = None
         self._mask_copy_backup = None
+        self.finder.clear()
         self.regions = []
         self.display_correction = None
         self.analysis_settings = {}

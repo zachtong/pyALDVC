@@ -7,6 +7,41 @@
 * Supported inputs: multi-page TIFF, a folder of 2-D slices, MATLAB `.mat`
   (`vol` variable, MATLAB `(x, y, z)` order is permuted automatically),
   `.npy`/`.npz`.
+* A file that holds more than one volume gives the one you name:
+  `load_volume(path, channel=1, time=3)` (both counted from 0; the first by
+  default, and the log says once which one was taken). ImageJ hyperstacks
+  and OME-TIFF are read with the axes they record, one channel and time
+  point at a time, so a long time series costs one volume of memory. For an
+  array without axis names (`.npy`, `.mat`, HDF5) the channel axis is
+  guessed from the shape; `axes="TZCYX"` says it outright. A MATLAB cell
+  array of volumes (`vol{1}`, `vol{2}`) is a time series. A colour (RGB)
+  stack is read as its luminance. `inspect_volume(path)` and
+  `al-dvc info path` tell what a file holds: axes, channels and their
+  names, time points, the voxel size it records.
+* In a configuration file the same options go under `load_kwargs`, e.g.
+  `load_kwargs: {channel: 1}`; in a script, `FileVolumeProvider(paths,
+  load_kwargs=[{"time": 0}, {"time": 1}])` makes the time points of one
+  file the frames of the sequence.
+* In the application, adding a file that holds several channels, time
+  points or scenes (or whose axes had to be guessed) opens the **import
+  dialog**: it says what the file holds, shows a slice of the volume the
+  choice reads, and asks for the channel, the scene and the time points --
+  one of them, or every time point as a frame, which turns one time-lapse
+  file into the whole sequence. The axis letters can be corrected there
+  (a z-stack saved as a time series is one click: *Read the time axis as
+  Z*), and the voxel size the file records can be copied into the
+  parameters. The choice can be shared by the other files added with it. A
+  plain stack is added as before, without a dialog. A frame's name carries
+  its choice (`scan.czi [C2 T5]`).
+* Microscope files are read directly: Imaris `.ims` (nothing to install),
+  Nikon `.nd2`, Zeiss `.czi`, Leica `.lif`, Olympus `.oib` / `.oif` /
+  `.oir` after `pip install "al-dvc[microscopy]"`. Channel names, the voxel
+  size and the scenes (LIF images, CZI scenes, ND2 positions, tiles) come
+  from the file. `.czi` and `.oir` need Python 3.12 or newer; on an older
+  Python the application says so when such a file is opened. `.oir` files
+  are read whole (the others read only the chosen volume). Not read:
+  OME-Zarr, Airyscan raw data, pyramid levels other than the full
+  resolution.
 * A boolean mask volume (`True` = material) per frame or one shared mask
   restricts the correlation to the specimen. Nodes whose subset covers less
   than `min_valid_ratio` of valid voxels are skipped and later inpainted;
@@ -14,6 +49,81 @@
 * Keep the volume of interest (`voi`) at least `winsize/2 + 5` voxels away
   from the borders you care about: the gradient stencil and the tricubic
   sampler need a 5-voxel margin.
+
+### Drawing and finding the region of interest
+
+The mask toolbar under the slices draws on any of the three planes: a
+rectangle, ellipse, polygon or brush, added to the mask, cut from it, or
+replacing it, through all slices, the current slice or a range. The mask of
+frame 0 is the region of interest; a mask on another frame only excludes its
+own voxels. Every edit can be undone, and a session keeps the drawing.
+
+**Zoom and pan.** Scroll on a slice to zoom about the pointer; drag with the
+middle mouse button to move; double-click the middle button, or press *Fit*,
+to see the whole slices again. The three planes share one view box, so
+zooming on a region in the XY plane narrows the XZ and YZ planes to it as
+well. Zoomed in, the slices are drawn at full resolution (one screen square
+per voxel once a view is narrow enough), which is how to check that a mask
+edge sits on the wall it should. The drawing tools work at any zoom.
+
+**Automatic mask.** The wand button opens a tool window with two searches.
+
+* *Regions without texture (voids, inclusions)* looks for the places where a
+  subset would have nothing to track: a void or a dark inclusion among the
+  beads, a bright but uniform inclusion, a destroyed or saturated zone. It
+  measures the local texture (the variance of the grey values, averaged
+  over a neighbourhood several speckles wide) and proposes every connected
+  region where it is low. Nothing is changed until you apply: the regions
+  are drawn on the slices, red when they will be excluded and amber when
+  they are kept, and a click on one (or on its row in the list) switches it.
+  The picture above the list shows every region at once, seen along z; a
+  click there brings the slices to that region. *Apply to the mask* turns the
+  choice into one operation of the mask history: a frame without a mask
+  gets everything but the excluded regions, a frame with a mask loses them.
+  - *Sensitivity* (default 50): higher finds fainter and smaller regions and
+    moves their edges outwards; lower keeps only the clear ones. Moving it
+    redraws the regions in about a second without reading the volume again.
+  - *Scale*: the width of the neighbourhood, automatic by default (about one
+    subset; for sparse beads about five bead spacings). A region narrower
+    than about one scale is not found, and two regions closer together than
+    the scale join. Set it by hand only when the automatic one is clearly
+    wrong; the window warns when the texture of the material is uneven.
+  - *Even out the brightness of the slices*: for confocal stacks that get
+    darker with depth. Leave it off for CT.
+* *Teach by painting*, in the same window, is for the cases the texture
+  search cannot decide: two materials with the same texture and different
+  grey values, a textureless inclusion you want to keep (a stiff particle the
+  subsets split around), a zone whose texture is only weaker. Choose *Leave
+  out* or *Keep* and drag on a slice: every stroke trains a classifier on the
+  strokes so far, and the regions follow within a second or two (the first
+  stroke also measures the texture). *Erase* removes the stroke you click;
+  *Undo stroke* and *Clear strokes* do what they say; choosing the active
+  tool again goes back to clicking regions. Strokes are drawn on the slice
+  they were painted on (magenta: leave out, green: keep).
+  - A void the texture search finds itself keeps the search's outline; your
+    strokes only decide whether it is left out, and a void you did not paint
+    follows the classifier (so painting one void also takes the others of
+    its kind). It is taken or left whole: cut it with the drawing tools
+    afterwards if you need to.
+  - Everything else -- the second texture, a weakly textured zone -- is the
+    classifier's: its outline is learnt, so paint a little on both sides of
+    the edge you care about.
+  - With only one kind painted, the other is borrowed from the texture (the
+    window says so); paint both for better edges.
+  - *Apply to the mask* stores the strokes with the operation, so a session
+    rebuilds the same mask from them.
+* *The sample against its background* is the intensity threshold (Otsu)
+  this button always ran, optionally keeping the largest piece and filling
+  enclosed holes. It suits a bright sample in air; on sparse beads it picks
+  the beads, not the material.
+
+The automatic mask works on the frame on screen. For a sequence, apply it on
+frame 0 and use *Copy to all frames*, or search each frame in turn when a
+void moves or grows. The search runs in the background and can be
+cancelled; on a 1024 x 1024 x 100 confocal stack it takes a few seconds.
+From a script, `al_dvc.mask.texture_candidates(volume, voxel_size)` returns
+the candidate regions and `result.mask()` the mask without the suggested
+ones.
 
 ### A synthetic case to try
 
@@ -217,7 +327,7 @@ The most useful fields:
 | `init_guess_method` | `"pyramid"` | `pyramid` / `ncc` / `zero` / `previous` |
 | `search_radius` | 8 | NCC search half-width (coarsest pyramid level); expands automatically for clipped peaks |
 | `init_subset` | None (= min(winsize, 16)) | NCC template size |
-| `interp_method` | `"cubic"` | `cubic` (Keys, = MATLAB `ba_interp3`) / `bspline` / `linear` |
+| `interp_method` | `"bspline"` | `bspline` (cubic B-spline on pre-filtered coefficients, +4 bytes/voxel) / `cubic` (Keys, = MATLAB `ba_interp3`) / `linear` |
 | `icgn_tol`, `icgn_max_iter` | 1e-2, 100 | IC-GN relative gradient-norm tolerance (MATLAB criterion) and iteration cap |
 | `icgn_dp_tol` | 1e-3 | IC-GN parameter-increment tolerance in voxels (gradient terms scaled by `winsize/2`) |
 | `icgn_patience` | 5 | give up on a node after this many iterations without improvement (status `stalled`); 0 disables |

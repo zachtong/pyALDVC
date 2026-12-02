@@ -10,7 +10,8 @@ masks: null                        # optional: one mask volume (reused) or one p
 output: "results/sample_A"
 basename: "sampleA"
 export: [npz, mat, vtk, report, summary]   # any of npz, mat, csv, vtk, report, summary
-load_kwargs: {}                    # e.g. {mat_key: "vol", matlab_order: true}
+load_kwargs: {}                    # e.g. {mat_key: "vol", matlab_order: true}; {channel: 1} for the
+                                   # second channel of multi-channel files (counted from 0)
 
 para:
   winsize: 32                      # scalar or [wx, wy, wz]
@@ -21,7 +22,7 @@ para:
   prefilter_sigma: 0.0             # Gaussian pre-smoothing for noisy scans (voxels)
   init_guess_method: pyramid       # pyramid | ncc | zero | previous
   search_radius: 8
-  interp_method: cubic             # cubic | bspline | linear
+  interp_method: bspline           # bspline | cubic | linear
   icgn_tol: 0.01
   use_global_step: true
   mu: 0.001

@@ -252,6 +252,41 @@ def available() -> bool:
     return import_error() is None
 
 
+# pyvista's tables of the VTK modules it imports on first use of one of their classes (pyvista >= 0.45)
+_PYVISTA_TABLES = ("_CORE_MODULES", "_PLOTTING_MODULES", "_OPENGL_MODULES")
+
+
+def pyvista_lazy_modules() -> list[str]:
+    """Every ``vtkmodules.vtk*`` module pyvista may import later, sorted; empty for a pyvista without the tables.
+
+    pyvista imports most of VTK lazily, on the first use of a class, so an application that runs fine
+    can still fail when a view uses a class for the first time. The portable bundle collects this list
+    (``packaging/pyaldvc.spec``) and the self-test checks it (1.2.1 shipped without 33 of these modules).
+    """
+    try:
+        import pyvista._vtk as lazy
+    except Exception:
+        return []
+    names: set[str] = set()
+    for table in _PYVISTA_TABLES:
+        names.update(getattr(lazy, table, {}) or {})
+    names.update((getattr(lazy, "_VTK_CLASS_TO_MODULE", {}) or {}).values())
+    return sorted(f"vtkmodules.{n}" for n in names if str(n).startswith("vtk"))
+
+
+def missing_vtk_modules() -> list[str]:
+    """The modules of :func:`pyvista_lazy_modules` that cannot be imported here."""
+    import importlib
+
+    missing = []
+    for name in pyvista_lazy_modules():
+        try:
+            importlib.import_module(name)
+        except Exception:
+            missing.append(name)
+    return missing
+
+
 @dataclass(frozen=True)
 class SceneOptions:
     """What to draw. Defaults match the slice viewer's overlay.

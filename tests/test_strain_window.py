@@ -101,8 +101,23 @@ def test_strain_window_computes_and_publishes(qapp, pair):
     assert sw.canvas.layout_key == "grid"
     sw.auto_range.setChecked(False)
     assert sw.vmin.isEnabled() and sw.vmax.value() > sw.vmin.value()
+    # the manual limits are the automatic ones, not their rounding: exx is uniform to about 1e-5 here
+    lo, hi = sw.canvas.last_clim
+    step = 10.0 ** (-sw.vmin.decimals())
+    assert abs(sw.vmin.value() - lo) <= step and abs(sw.vmax.value() - hi) <= step
     sw.close()
     window.close()
+
+
+def test_range_decimals_keep_narrow_limits_apart():
+    from al_dvc.gui.strain_window import MAX_RANGE_DECIMALS, RANGE_DECIMALS, range_decimals
+
+    assert range_decimals(0.0, 1.5) == RANGE_DECIMALS and range_decimals(-0.02, 0.03) == RANGE_DECIMALS
+    assert range_decimals(0.009957, 0.010005) == 6  # both read 0.0100 at four decimals
+    assert round(0.009957, 6) < round(0.010005, 6)
+    assert range_decimals(2.0e-4, 5.5e-4) == 5
+    assert range_decimals(1.0, 1.0) == RANGE_DECIMALS and range_decimals(float("nan"), 1.0) == RANGE_DECIMALS
+    assert range_decimals(0.0, 1e-30) == MAX_RANGE_DECIMALS
 
 
 def test_strain_window_without_results(qapp):

@@ -140,7 +140,7 @@ Only 3-4 ADMM iterations are needed in practice. The output is `u_hat`
 |---|---|---|
 | Image gradient | 7-point central stencil (`[-1/60, 3/20, -3/4, 0, 3/4, -3/20, 1/60]`), zero in a 3-voxel border | identical to MATLAB `stencil7` and pyALDIC; O(h^6) |
 | Pre-smoothing | optional Gaussian `prefilter_sigma` applied to every normalised volume before gradients/correlation | the stencil amplifies white noise ~1.1x; at SNR < 5 a 0.8-voxel blur lowers displacement RMSE by ~1.5-2x (validation report) |
-| Sub-voxel interpolation | `cubic` = Keys cubic convolution (a = -0.5, what `ba_interp3` does), `bspline` = cubic B-spline on pre-filtered coefficients (most accurate, SciPy `spline_filter`), `linear` = trilinear (fastest) | user-selectable; default `cubic` for MATLAB parity |
+| Sub-voxel interpolation | `cubic` = Keys cubic convolution (a = -0.5, what `ba_interp3` does), `bspline` = cubic B-spline on pre-filtered coefficients (most accurate, SciPy `spline_filter`), `linear` = trilinear (fastest) | user-selectable; default `bspline` (was `cubic` up to 1.2.1): the interpolating spline has the smaller sub-voxel error and costs 4 bytes per voxel for the coefficient array. Pass `interp_method="cubic"` for MATLAB parity |
 | ZNSSD statistics | over mask-valid voxels of the subset; `bottom = sqrt(sum (f - mean)^2)` (= MATLAB `sqrt((n-1)*var)` with the sample variance) | MATLAB convention, keeps `b` scaling identical and ZNCC <= 1 |
 | IC-GN convergence | relative gradient norm `< icgn_tol` (MATLAB criterion, 1e-2) OR absolute `< 1e-5` OR parameter increment `|dP| < icgn_dp_tol` (1e-3 voxel, gradient terms scaled by `winsize/2`) | the MATLAB relative criterion depends on the starting point (from a sub-voxel initial guess it is far stricter than from an integer one), so the increment criterion is the operative one. At 1e-2 (the pyALDIC value) it leaves 0.03-0.05 voxel unconverged along weakly textured directions of real CT data; 1e-3 costs about twice the local iterations (7 -> 13 on the `20190504_cut` scan) and is the DIC-literature value |
 | IC-GN stall detection | a 12-DOF node is abandoned (status `stalled`, best-ZNCC iterate returned) after `icgn_patience` (5) iterations that do not raise the ZNCC by 1e-4; a 3-DOF node after that many iterations that do not shrink the step norm | on the `20190504_cut` scan the top six node layers lie outside the specimen: there MATLAB and pyALDVC both produced garbage and pyALDVC spent 30-40 iterations per node (max 100), more than doubling the run time. The 3-DOF rule cannot use the ZNCC because the proximal term legitimately lowers it |
@@ -331,15 +331,17 @@ Let `V = nz*ny*nx` (voxels), `N` nodes, `S = prod(winsize + 1)` subset voxels.
 |---|---|---|
 | reference volume (normalised) | float32 | 4V |
 | reference gradients gx, gy, gz (`gradient_mode="stored"`; 0 with `"on_the_fly"`, where the kernels evaluate the stencil on f) | float32 | 12V |
-| deformed volume (normalised, optionally B-spline prefiltered) | float32 | 4V |
+| deformed volume (normalised) | float32 | 4V |
+| cubic B-spline coefficients of the deformed volume (`interp_method="bspline"`, the default; none with `cubic` or `linear`) | float32 | 4V |
 | masks (optional) | uint8 | 2V |
 | per-node cache: H (12x12), meanf, bottomf, n_valid | float64 | 147N * 8 |
 | per-node results U, F, status, iter, zncc | float64 | ~13N * 8 |
 | global operators Kg, M, G_x, G_y, G_z | CSR float64 | ~27N nnz each |
 
-Total 21 V bytes (9 V with `gradient_mode="on_the_fly"`, at 15-20 % more
-local-step time). A 512^3 volume pair costs 2.8 GB (1.2 GB); 1024^3 costs
-22.5 GB (9.7 GB); 1536^3 costs 76 GB (33 GB). `memory_model` computes these
+Total 25 V bytes (13 V with `gradient_mode="on_the_fly"`, at 15-20 % more
+local-step time). A 512^3 volume pair costs 3.4 GB (1.7 GB); 1024^3 costs
+26.8 GB (14.0 GB); 1536^3 costs 91 GB (47 GB). `interp_method="cubic"` or
+`"linear"` saves the coefficient array, 4 V. `memory_model` computes these
 numbers and the pipeline logs them at start. Frames stream from disk through
 `VolumeProvider` so only one reference and one deformed volume are resident;
 `ListVolumeProvider` (in-memory sequences, the GUI) normalises on demand and
@@ -674,7 +676,12 @@ remote desktops), so the whole panel is testable headless. The panel follows
 the shared display state (field, frame, colour map, range, opacity) and the
 slice sliders, and only re-renders while its tab is visible. pyvista and
 pyvistaqt are regular dependencies; should they be missing the tab shows the
-install command.
+install command, and the self-test fails. pyvista (0.45 and later) imports
+most VTK modules on the first use of one of their classes, listed in
+`pyvista._vtk`: `view3d_scene.missing_vtk_modules` imports them all, the
+self-test fails on any that is missing, and the portable bundle collects
+them (`packaging/pyaldvc.spec`). The bundle of 1.2.1 lacked 33 of them and
+its 3-D tab could not start.
 
 ### Batch runs
 

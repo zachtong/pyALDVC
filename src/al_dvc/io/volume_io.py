@@ -1,7 +1,11 @@
-"""Volume file I/O: TIFF stacks, MATLAB ``.mat``, NumPy, HDF5, slice folders, and (optional readers)
-NIfTI, NRRD and DICOM series.
+"""Volume file I/O: TIFF stacks (plain, ImageJ hyperstacks, OME-TIFF), MATLAB ``.mat``, NumPy, HDF5,
+slice folders, and (optional readers) NIfTI, NRRD and DICOM series.
 
-All loaders return ``(nz, ny, nx)`` arrays (``vol[z, y, x]``).
+All loaders return ``(nz, ny, nx)`` arrays (``vol[z, y, x]``). A file that holds more than one volume
+-- channels, time points, scenes -- gives the one named by ``channel=``, ``time=`` and ``scene=``
+(each counting from 0; by default the first), and :func:`inspect_volume` tells what a file holds
+without reading it. The axes of a file that does not name them are guessed from its shape; ``axes=``
+overrides the guess. The format readers are in :mod:`al_dvc.io.readers`.
 
 MATLAB ALDVC keeps volumes as ``vol(x, y, z)``. ``load_volume`` therefore
 transposes ``.mat`` arrays with ``matlab_order=True`` (default for ``.mat``)
@@ -25,227 +29,83 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..core.data_structures import VOIRange
+from . import readers
+from .layout import VolumeLayout, VolumeSelection
+from .readers import OPTIONAL_READERS, VOLUME_EXT, ReadRequest
+from .readers import is_dicom_folder as _is_dicom_folder  # noqa: F401 -- the name callers and tests know
 from .volume_ops import normalize_volume
 
-_TIFF_EXT = {".tif", ".tiff"}
-_SLICE_EXT = {".tif", ".tiff", ".png", ".bmp", ".jpg", ".jpeg"}
-_HDF5_EXT = {".h5", ".hdf5", ".hdf"}
-_NIFTI_EXT = {".nii", ".nii.gz"}
-_NRRD_EXT = {".nrrd", ".nhdr"}
-_DICOM_EXT = {".dcm", ".dicom", ""}
-VOLUME_EXT = _TIFF_EXT | {".mat", ".npy", ".npz"} | _HDF5_EXT | _NIFTI_EXT | _NRRD_EXT
-OPTIONAL_READERS = {"nifti": "nibabel", "nrrd": "pynrrd", "dicom": "pydicom"}
-_MAT_NAMES = ("vol", "Img", "img", "volume", "V", "data")  # the variables a .mat is searched for, in this order
-_MAT_NUMERIC = {"double", "single", "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64", "logical"}
+__all__ = [
+    "OPTIONAL_READERS",
+    "SELECTION_KEYS",
+    "VOLUME_EXT",
+    "FileVolumeProvider",
+    "VolumeShapeError",
+    "clean_load_options",
+    "inspect_volume",
+    "load_volume",
+    "load_volumes",
+    "read_volume_shape",
+    "resolve_volume_paths",
+    "save_volume",
+    "shape_text",
+    "volume_info",
+]
+
 # A header read slower than this was a download (cloud drive) or a slow share: worth saying why the wait
 SLOW_HEADER_READ_S = 2.0
+SELECTION_KEYS = ("channel", "time", "scene", "axes")  # the loader options that choose a volume inside a file
 
 logger = logging.getLogger(__name__)
+_defaults_noted: set[tuple[str, str]] = set()  # (file, what was defaulted): each is said once per process
 
 
-# ---------------------------------------------------------------------------
-# Readers
-# ---------------------------------------------------------------------------
+def _request(mat_key, matlab_order, slice_pattern, channel, time, scene, axes, deep: bool = False) -> ReadRequest:
+    return ReadRequest(
+        mat_key=mat_key,
+        matlab_order=matlab_order,
+        slice_pattern=slice_pattern,
+        selection=VolumeSelection(channel=channel, time=time, scene=scene, axes=axes),
+        deep=deep,
+    )
 
 
-def _read_tiff(path: Path) -> NDArray:
-    import tifffile
-
-    with tifffile.TiffFile(str(path)) as tf:
-        arr = tf.asarray()
-    return _squeeze_to_3d(arr, path)
-
-
-def _squeeze_to_3d(arr: NDArray, path: Path) -> NDArray:
-    arr = np.asarray(arr)
-    if arr.ndim == 4:
-        # (Z, Y, X, C) or (C, Z, Y, X): drop the channel axis
-        if arr.shape[-1] in (1, 3, 4):
-            arr = arr[..., 0]
-        elif arr.shape[0] in (1, 3, 4):
-            arr = arr[0]
-    if arr.ndim == 2:
-        arr = arr[np.newaxis, ...]
-    if arr.ndim != 3:
-        raise ValueError(f"{path}: expected a 3-D volume, got shape {arr.shape}")
-    return arr
+def clean_load_options(options: object) -> dict:
+    """The reader options in ``options`` (a mapping from a session, a configuration, a dialog) that
+    :func:`load_volume` takes, checked: unknown keys and values of the wrong kind are dropped, so a
+    file written by another version or by hand cannot make a frame unreadable."""
+    if not isinstance(options, dict):
+        return {}
+    out: dict = {}
+    for key in ("channel", "time", "scene"):
+        value = options.get(key)
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool) and int(value) >= (-1 if key == "channel" else 0):
+            out[key] = int(value)
+    for key in ("axes", "mat_key", "slice_pattern"):
+        value = options.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip().upper() if key == "axes" else value
+    if isinstance(options.get("matlab_order"), bool):
+        out["matlab_order"] = options["matlab_order"]
+    return out
 
 
-def _read_mat(path: Path, key: str | None) -> NDArray:
-    """Read the first 3-D array (or ``key``) from a v5/v7 or v7.3 ``.mat``."""
-    try:
-        from scipy.io import loadmat
-
-        data = loadmat(str(path))
-        candidates = {k: v for k, v in data.items() if not k.startswith("__")}
-        arr = _pick_mat_array(candidates, key, path)
-    except NotImplementedError:
-        import h5py
-
-        with h5py.File(str(path), "r") as h5:
-            candidates = {}
-            for k in h5.keys():
-                obj = h5[k]
-                if isinstance(obj, h5py.Dataset):
-                    candidates[k] = obj[()]
-                elif isinstance(obj, h5py.Group):
-                    for k2 in obj.keys():
-                        if isinstance(obj[k2], h5py.Dataset):
-                            candidates[f"{k}/{k2}"] = obj[k2][()]
-            arr = _pick_mat_array(candidates, key, path)
-            # HDF5 stores MATLAB arrays transposed (C order of the MATLAB
-            # column-major layout): a MATLAB (x, y, z) array reads as (z, y, x).
-            # Bring it back to MATLAB (x, y, z) so the caller's transpose
-            # below applies uniformly.
-            arr = np.transpose(arr, (2, 1, 0))
-    return arr
-
-
-def _pick_mat_array(candidates: dict, key: str | None, path: Path) -> NDArray:
-    if key is not None:
-        if key not in candidates:
-            raise KeyError(f"{path}: variable '{key}' not found (available: {sorted(candidates)})")
-        arr = candidates[key]
-    else:
-        arr = None
-        for k in _MAT_NAMES:
-            if k in candidates:
-                arr = candidates[k]
-                break
-        if arr is None:
-            three_d = [v for v in candidates.values() if isinstance(v, np.ndarray) and v.ndim == 3]
-            if not three_d:
-                raise ValueError(f"{path}: no 3-D array found (variables: {sorted(candidates)})")
-            arr = three_d[0]
-    # MATLAB cell arrays (vol{1}) come back as object arrays
-    while isinstance(arr, np.ndarray) and arr.dtype == object:
-        arr = arr.ravel()[0]
-    arr = np.asarray(arr)
-    if arr.ndim != 3:
-        raise ValueError(f"{path}: expected a 3-D array, got shape {arr.shape}")
-    return arr
-
-
-def _read_hdf5(path: Path, key: str | None) -> NDArray:
-    """First 3-D dataset of an HDF5 file (or the dataset at ``key``, a path inside the file)."""
-    import h5py
-
-    with h5py.File(str(path), "r") as f:
-        if key is not None:
-            if key not in f:
-                raise KeyError(f"{path}: no dataset '{key}'")
-            return np.asarray(f[key])
-        found: list[str] = []
-
-        def visit(name, obj):
-            if isinstance(obj, h5py.Dataset) and obj.ndim == 3 and not found:
-                found.append(name)
-
-        f.visititems(visit)
-        if not found:
-            raise ValueError(f"{path}: no 3-D dataset found (pass mat_key=<dataset path>)")
-        return np.asarray(f[found[0]])
-
-
-def _optional(module: str, kind: str):
-    try:
-        return __import__(module)
-    except ImportError as exc:
-        pkg = OPTIONAL_READERS[kind]
-        raise ImportError(f"reading {kind} volumes needs the optional package '{pkg}': pip install {pkg}") from exc
-
-
-def _read_nifti(path: Path) -> NDArray:
-    """NIfTI (``.nii`` / ``.nii.gz``): stored (x, y, z) -> ``(z, y, x)``."""
-    nib = _optional("nibabel", "nifti")
-    img = nib.load(str(path))
-    arr = np.asarray(img.dataobj)
-    return np.transpose(_squeeze_to_3d(arr, path), (2, 1, 0))
-
-
-def _read_nrrd(path: Path) -> NDArray:
-    """NRRD: pynrrd returns Fortran-ordered (x, y, z) -> ``(z, y, x)``."""
-    nrrd = _optional("nrrd", "nrrd")
-    arr, _header = nrrd.read(str(path))
-    return np.transpose(_squeeze_to_3d(np.asarray(arr), path), (2, 1, 0))
-
-
-def _read_dicom_folder(folder: Path) -> NDArray:
-    """A folder of single-slice DICOM files, stacked by InstanceNumber (else by slice position, else by name)."""
-    pydicom = _optional("pydicom", "dicom")
-    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in _DICOM_EXT)
-    datasets = []
-    for p in files:
-        try:
-            ds = pydicom.dcmread(str(p), force=True)
-        except Exception:
-            continue
-        if hasattr(ds, "pixel_array"):
-            datasets.append((p, ds))
-    if not datasets:
-        raise FileNotFoundError(f"No DICOM slices in {folder}")
-
-    def order(item):
-        p, ds = item
-        num = getattr(ds, "InstanceNumber", None)
-        pos = getattr(ds, "ImagePositionPatient", None)
-        return (0, float(num), "") if num is not None else ((1, float(pos[2]), "") if pos is not None else (2, 0.0, p.name))
-
-    datasets.sort(key=order)
-    slices = [np.asarray(ds.pixel_array) for _p, ds in datasets]
-    shapes = {s.shape for s in slices}
-    if len(shapes) != 1:
-        raise ValueError(f"{folder}: DICOM slices have inconsistent shapes {sorted(shapes)}")
-    return np.stack(slices, axis=0)
-
-
-def _is_dicom_folder(folder: Path) -> bool:
-    files = [p for p in folder.iterdir() if p.is_file()]
-    if not files:
-        return False
-    if any(p.suffix.lower() in _SLICE_EXT for p in files):
-        return False
-    if any(p.suffix.lower() in {".dcm", ".dicom"} for p in files):
-        return True
-    try:
-        with open(files[0], "rb") as fh:
-            fh.seek(128)
-            return fh.read(4) == b"DICM"
-    except OSError:
-        return False
-
-
-def _read_slices(folder: Path, pattern: str | None) -> NDArray:
-    pat = pattern or "*"
-    files = sorted(p for p in folder.glob(pat) if p.suffix.lower() in _SLICE_EXT)
-    if not files:
-        raise FileNotFoundError(f"No slice images matching '{pat}' in {folder}")
-    slices = [_read_slice(p) for p in files]
-    shapes = {s.shape for s in slices}
-    if len(shapes) != 1:
-        raise ValueError(f"{folder}: slices have inconsistent shapes {sorted(shapes)}")
-    return np.stack(slices, axis=0)
-
-
-def _read_slice(path: Path) -> NDArray:
-    if path.suffix.lower() in _TIFF_EXT:
-        import tifffile
-
-        arr = tifffile.imread(str(path))
-    else:
-        from PIL import Image
-
-        with Image.open(path) as im:
-            arr = np.asarray(im)
-    if arr.ndim == 3:
-        if arr.shape[-1] in (3, 4):  # colour slice: ITU-R 601 luminance, alpha ignored
-            rgb = arr[..., :3].astype(np.float32)
-            arr = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32)
-        else:
-            arr = arr[..., 0]
-    if arr.ndim != 2:
-        raise ValueError(f"{path}: expected a 2-D slice, got shape {arr.shape}")
-    return arr
+def _note_defaults(p: Path, layout: VolumeLayout, sel: VolumeSelection) -> None:
+    """Say, once per file, which volume was taken where the caller did not choose."""
+    notes = []
+    if layout.guessed and sel.axes is None:
+        notes.append(f"axes read as {layout.axes} from the shape {layout.shape} (axes= overrides)")
+    if layout.n_channels > 1 and sel.channel is None:
+        what = "the luminance of its colour samples" if layout.is_colour else f"{layout.channel_label(0)} (channel=0)"
+        notes.append(f"{layout.n_channels} channels, reading {what}")
+    if layout.n_times > 1 and sel.time is None:
+        notes.append(f"{layout.n_times} time points, reading the first (time=0)")
+    if layout.n_scenes > 1 and sel.scene is None:
+        notes.append(f"{layout.n_scenes} scenes, reading the first (scene=0)")
+    text = "; ".join(notes)
+    if text and (str(p), text) not in _defaults_noted:
+        _defaults_noted.add((str(p), text))
+        logger.warning("%s: %s", p.name, text)
 
 
 # ---------------------------------------------------------------------------
@@ -260,73 +120,75 @@ def load_volume(
     matlab_order: bool | None = None,
     slice_pattern: str | None = None,
     dtype: np.dtype | None = None,
+    channel: int | None = None,
+    time: int | None = None,
+    scene: int | None = None,
+    axes: str | None = None,
 ) -> NDArray:
     """Load one volume as a ``(nz, ny, nx)`` array.
 
     Args:
-        path: ``.tif/.tiff`` stack, ``.mat``, ``.npy``, ``.npz`` (first array),
-            ``.h5/.hdf5`` (first 3-D dataset or ``mat_key``), ``.nii/.nii.gz``
-            (nibabel), ``.nrrd`` (pynrrd), a folder of 2-D slices (TIFF, PNG,
-            BMP, JPEG; colour slices become luminance) or a folder of DICOM
-            files (pydicom, stacked by InstanceNumber)
-            or a folder of 2-D slices.
+        path: ``.tif/.tiff`` stack (plain, ImageJ hyperstack, OME-TIFF), ``.mat``, ``.npy``,
+            ``.npz`` (first array), ``.h5/.hdf5`` (first 3-D dataset or ``mat_key``),
+            ``.nii/.nii.gz`` (nibabel), ``.nrrd`` (pynrrd), a folder of 2-D slices (TIFF, PNG,
+            BMP, JPEG; colour slices become luminance) or a folder of DICOM files (pydicom,
+            stacked by InstanceNumber).
         mat_key: variable name inside a ``.mat`` file (default: ``vol`` or the
-            first 3-D array).
+            first 3-D array); member of an ``.npz``; dataset path in an HDF5 file.
         matlab_order: if True, the file stores ``(x, y, z)`` and is transposed
             to ``(z, y, x)``. Defaults to True for ``.mat``, False otherwise.
         slice_pattern: glob for slice folders (default ``*``).
         dtype: optional cast (e.g. ``np.float32``) applied at the end.
+        channel: channel of a multi-channel file, from 0 (default 0). A colour (RGB) image
+            is read as its luminance unless a sample is named; ``-1`` asks for the luminance.
+        time: time point of a time series, from 0 (default 0). For a MATLAB cell array of
+            volumes (``vol{1}``, ``vol{2}``...) the element.
+        scene: scene / series / position of a file that holds several, from 0 (default 0).
+        axes: the role of each stored axis, one letter of ``TCZYXS`` per axis (e.g. ``"TZCYX"``),
+            for a file that does not name its axes or names them wrongly.
+
+    A file with several channels, time points or scenes that is read without choosing logs once
+    which volume was taken. :func:`inspect_volume` tells what a file holds before it is read.
     """
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Volume not found: {p}")
-    suffix = p.suffix.lower()
-    name = p.name.lower()
-    if p.is_dir():
-        arr = _read_dicom_folder(p) if _is_dicom_folder(p) else _read_slices(p, slice_pattern)
-        if matlab_order is None:
-            matlab_order = False
-    elif suffix in _HDF5_EXT:
-        arr = _read_hdf5(p, mat_key)
-        if matlab_order is None:
-            matlab_order = False
-    elif name.endswith(".nii.gz") or suffix == ".nii":
-        arr = _read_nifti(p)
-        if matlab_order is None:
-            matlab_order = False
-    elif suffix in _NRRD_EXT:
-        arr = _read_nrrd(p)
-        if matlab_order is None:
-            matlab_order = False
-    elif suffix in _TIFF_EXT:
-        arr = _read_tiff(p)
-        if matlab_order is None:
-            matlab_order = False
-    elif suffix == ".mat":
-        arr = _read_mat(p, mat_key)
-        if matlab_order is None:
-            matlab_order = True
-    elif suffix == ".npy":
-        arr = np.load(str(p), mmap_mode=None)
-        if matlab_order is None:
-            matlab_order = False
-    elif suffix == ".npz":
-        with np.load(str(p)) as z:
-            key = mat_key or (z.files[0] if z.files else None)
-            if key is None:
-                raise ValueError(f"{p}: empty .npz archive")
-            arr = z[key]
-        if matlab_order is None:
-            matlab_order = False
-    else:
-        raise ValueError(f"Unsupported volume format '{suffix}' ({p}).")
-
-    arr = _squeeze_to_3d(np.asarray(arr), p)
-    if matlab_order:
+    req = _request(mat_key, matlab_order, slice_pattern, channel, time, scene, axes)
+    arr, layout = readers.read(p, req)
+    _note_defaults(p, layout, req.selection)
+    if readers.flips(readers.kind_of(p), req):
         arr = np.transpose(arr, (2, 1, 0))
     if dtype is not None:
         arr = arr.astype(dtype, copy=False)
     return np.ascontiguousarray(arr)
+
+
+def inspect_volume(
+    path: str | os.PathLike,
+    *,
+    mat_key: str | None = None,
+    matlab_order: bool | None = None,
+    slice_pattern: str | None = None,
+    scene: int | None = None,
+    axes: str | None = None,
+    deep: bool = False,
+) -> VolumeLayout | None:
+    """What ``path`` holds, from its header alone: axes, channels and their names, time points,
+    scenes, the voxel size it records. No voxel is read.
+
+    Returns ``None`` when only reading can tell (a MATLAB v5 cell array, a struct, a DICOM folder) and
+    for a format this package does not read; with ``deep`` a v5 cell array is read to find out (the
+    whole variable: seconds for a large file). A cell array of volumes is described as a time series,
+    ``T`` in front of the axes of one volume. Raises ``FileNotFoundError`` for a missing path and the
+    reader's own error for a file it cannot open.
+
+    The layout describes the stored array; :func:`read_volume_shape` gives the ``(nz, ny, nx)``
+    shape :func:`load_volume` returns.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Volume not found: {p}")
+    return readers.describe(p, _request(mat_key, matlab_order, slice_pattern, None, None, scene, axes, deep))
 
 
 def resolve_volume_paths(spec: str | os.PathLike | Sequence[str | os.PathLike]) -> list[Path]:
@@ -368,7 +230,7 @@ def save_volume(path: str | os.PathLike, vol: NDArray, *, matlab_order: bool = F
     if matlab_order:
         arr = np.transpose(arr, (2, 1, 0))
     suffix = p.suffix.lower()
-    if suffix in _TIFF_EXT:
+    if suffix in readers.TIFF_EXT:
         import tifffile
 
         tifffile.imwrite(str(p), np.ascontiguousarray(arr))
@@ -378,7 +240,7 @@ def save_volume(path: str | os.PathLike, vol: NDArray, *, matlab_order: bool = F
         from scipy.io import savemat
 
         savemat(str(p), {"vol": arr}, do_compression=True)
-    elif suffix in _HDF5_EXT:
+    elif suffix in readers.HDF5_EXT:
         import h5py
 
         with h5py.File(str(p), "w") as f:
@@ -409,171 +271,6 @@ def _mismatch_message(reference: Path, ref_shape: Sequence[int], problems: list[
     )
 
 
-def _squeezed_shape(shape: Sequence[int]) -> tuple[int, int, int] | None:
-    """The shape :func:`_squeeze_to_3d` gives an array of ``shape``; ``None`` where it refuses the array."""
-    s = tuple(int(v) for v in shape)
-    if len(s) == 4:
-        if s[-1] in (1, 3, 4):
-            s = s[:-1]
-        elif s[0] in (1, 3, 4):
-            s = s[1:]
-    if len(s) == 2:
-        s = (1, *s)
-    return s if len(s) == 3 else None  # type: ignore[return-value]
-
-
-def _npy_header_shape(fh) -> tuple[int, ...] | None:
-    """The shape in a ``.npy`` header, ``fh`` at its magic string; ``None`` for a format version without a public reader."""
-    from numpy.lib import format as npy_format
-
-    version = npy_format.read_magic(fh)
-    readers = {(1, 0): npy_format.read_array_header_1_0, (2, 0): npy_format.read_array_header_2_0}
-    if version not in readers:
-        return None
-    shape, _fortran, _dtype = readers[version](fh)
-    return tuple(int(s) for s in shape)
-
-
-def _npz_header_shape(path: Path, key: str | None) -> tuple[int, ...] | None:
-    """The member ``load_volume`` reads (``key``, else the first), resolved as ``np.load``'s archive does."""
-    import zipfile
-
-    with zipfile.ZipFile(str(path)) as zf:
-        names = zf.namelist()
-        files = [n[:-4] if n.endswith(".npy") else n for n in names]
-        if not files:
-            return None
-        key = key or files[0]
-        member = key if key in names else (key + ".npy" if key in files else None)
-        if member is None:
-            return None
-        with zf.open(member) as fh:
-            return _npy_header_shape(fh)
-
-
-def _hdf5_header_shape(path: Path, key: str | None) -> tuple[int, ...] | None:
-    import h5py
-
-    with h5py.File(str(path), "r") as f:
-        if key is not None:
-            obj = f.get(key)
-            return tuple(int(s) for s in obj.shape) if isinstance(obj, h5py.Dataset) else None
-        found: list[tuple[int, ...]] = []
-
-        def visit(_name, obj):
-            if isinstance(obj, h5py.Dataset) and obj.ndim == 3 and not found:
-                found.append(tuple(int(s) for s in obj.shape))
-
-        f.visititems(visit)  # the same walk as _read_hdf5: the first 3-D dataset
-        return found[0] if found else None
-
-
-def _pick_mat_name(ndims: dict[str, int], key: str | None) -> str | None:
-    """The variable :func:`_pick_mat_array` picks, from the variables' dimension counts."""
-    if key is not None:
-        return key if key in ndims else None
-    for name in _MAT_NAMES:
-        if name in ndims:
-            return name
-    return next((name for name, nd in ndims.items() if nd == 3), None)
-
-
-def _mat_header_shape(path: Path, key: str | None) -> tuple[int, ...] | None:
-    """Shape of the array :func:`_read_mat` returns (MATLAB ``(x, y, z)`` order); ``None`` for a cell, a struct
-    or anything else whose content is only known once read."""
-    try:
-        from scipy.io import whosmat
-
-        listing = whosmat(str(path))
-    except NotImplementedError:  # v7.3 is HDF5
-        return _mat73_header_shape(path, key)
-    variables = {name: (tuple(int(s) for s in shape), mclass) for name, shape, mclass in listing}
-    name = _pick_mat_name({k: len(v[0]) for k, v in variables.items()}, key)
-    if name is None:
-        return None
-    shape, mclass = variables[name]
-    return shape if mclass in _MAT_NUMERIC and len(shape) == 3 else None
-
-
-def _mat73_header_shape(path: Path, key: str | None) -> tuple[int, ...] | None:
-    import h5py
-
-    with h5py.File(str(path), "r") as h5:
-        datasets = {}
-        for k in h5.keys():  # the same variables, in the same order, as _read_mat reads them
-            obj = h5[k]
-            if isinstance(obj, h5py.Dataset):
-                datasets[k] = obj
-            elif isinstance(obj, h5py.Group):
-                for k2 in obj.keys():
-                    if isinstance(obj[k2], h5py.Dataset):
-                        datasets[f"{k}/{k2}"] = obj[k2]
-        name = _pick_mat_name({k: d.ndim for k, d in datasets.items()}, key)
-        if name is None:
-            return None
-        ds = datasets[name]
-        if ds.ndim != 3 or ds.dtype.kind not in "biuf":  # references (cells), structs, strings
-            return None
-        return tuple(int(s) for s in ds.shape[::-1])  # _read_mat transposes the (z, y, x) dataset to MATLAB's (x, y, z)
-
-
-def _tiff_header_shape(path: Path) -> tuple[int, ...] | None:
-    import tifffile
-
-    with tifffile.TiffFile(str(path)) as tf:  # the first series is what TiffFile.asarray() returns
-        return tuple(int(s) for s in tf.series[0].shape) if tf.series else None
-
-
-def _slices_header_shape(folder: Path, pattern: str | None) -> tuple[int, ...] | None:
-    """Slice count by the first slice's size: :func:`_read_slices` insists that every slice has that size."""
-    files = sorted(p for p in folder.glob(pattern or "*") if p.suffix.lower() in _SLICE_EXT)
-    if not files:
-        return None
-    first = files[0]
-    if first.suffix.lower() in _TIFF_EXT:
-        import tifffile
-
-        with tifffile.TiffFile(str(first)) as tf:
-            s = tuple(int(v) for v in tf.series[0].shape) if tf.series else ()
-    else:
-        from PIL import Image
-
-        with Image.open(first) as im:
-            width, height = im.size
-            s = (height, width)
-    if len(s) == 3:
-        s = s[:2]  # colour becomes luminance, another third axis loses all but its first plane (_read_slice)
-    return (len(files), *s) if len(s) == 2 else None
-
-
-def _header_shape(p: Path, key: str | None, pattern: str | None) -> tuple[tuple[int, ...] | None, bool]:
-    """``(shape the reader returns, default matlab_order)``, dispatched exactly as :func:`load_volume` does."""
-    suffix = p.suffix.lower()
-    name = p.name.lower()
-    if p.is_dir():
-        return (None if _is_dicom_folder(p) else _slices_header_shape(p, pattern)), False
-    if suffix in _HDF5_EXT:
-        return _hdf5_header_shape(p, key), False
-    if name.endswith(".nii.gz") or suffix == ".nii":
-        img = _optional("nibabel", "nifti").load(str(p))
-        s = _squeezed_shape(img.shape)
-        return (None if s is None else s[::-1]), False  # _read_nifti: (x, y, z) -> (z, y, x)
-    if suffix in _NRRD_EXT:
-        header = _optional("nrrd", "nrrd").read_header(str(p))
-        s = _squeezed_shape(tuple(int(v) for v in header["sizes"]))
-        return (None if s is None else s[::-1]), False  # _read_nrrd: Fortran (x, y, z) -> (z, y, x)
-    if suffix in _TIFF_EXT:
-        return _tiff_header_shape(p), False
-    if suffix == ".mat":
-        return _mat_header_shape(p, key), True
-    if suffix == ".npy":
-        with open(p, "rb") as fh:
-            return _npy_header_shape(fh), False
-    if suffix == ".npz":
-        return _npz_header_shape(p, key), False
-    return None, False
-
-
 def read_volume_shape(
     path: str | os.PathLike,
     *,
@@ -581,10 +278,15 @@ def read_volume_shape(
     matlab_order: bool | None = None,
     slice_pattern: str | None = None,
     dtype: np.dtype | None = None,
+    channel: int | None = None,
+    time: int | None = None,
+    scene: int | None = None,
+    axes: str | None = None,
 ) -> tuple[int, int, int] | None:
     """The ``(nz, ny, nx)`` shape :func:`load_volume` returns for ``path``, read from the file's header alone.
 
-    Takes :func:`load_volume`'s options (``dtype`` does not change a shape and is ignored). No voxel is read,
+    Takes :func:`load_volume`'s options (``dtype``, ``channel`` and ``time`` do not change a shape and are
+    ignored). No voxel is read,
     so a 4-GB scan is sized in milliseconds -- unless it sits on a cloud drive (Box Drive, OneDrive) that has
     not synced it yet: those download the whole file on the first read of any byte, 26-45 s for a 3.7-GB scan
     on Box Drive. Callers that must stay responsive read sizes off their main thread.
@@ -596,23 +298,44 @@ def read_volume_shape(
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Volume not found: {p}")
+    req = _request(mat_key, matlab_order, slice_pattern, None, None, scene, axes)
     try:
-        raw, default_order = _header_shape(p, mat_key, slice_pattern)
+        layout = readers.describe(p, req)
     except Exception as exc:  # an unreadable or unusual header: the load decides, and says why
         logger.debug("no size from the header of %s: %s", p, exc)
         return None
-    shape = None if raw is None else _squeezed_shape(raw)
-    if shape is None:
+    if layout is None:
         return None
-    if matlab_order if matlab_order is not None else default_order:
-        shape = shape[::-1]
-    return shape  # type: ignore[return-value]
+    shape = layout.volume_shape
+    return shape[::-1] if readers.flips(readers.kind_of(p), req) else shape  # type: ignore[return-value]
 
 
-def volume_info(path: str | os.PathLike) -> dict:
-    """Shape/dtype/intensity summary of a volume file (loads it)."""
-    arr = load_volume(path)
+def volume_info(path: str | os.PathLike, **load_kwargs) -> dict:
+    """Shape/dtype/intensity summary of a volume file (loads it), with what the file holds where its
+    header tells: axes, channels, time points, scenes, voxel size. ``load_kwargs`` are
+    :func:`load_volume`'s options."""
+    arr = load_volume(path, **load_kwargs)
+    held: dict = {}
+    try:
+        keys = ("mat_key", "matlab_order", "slice_pattern", "scene", "axes")
+        layout = inspect_volume(path, **{k: v for k, v in load_kwargs.items() if k in keys})
+    except Exception as exc:  # the volume was read: a header that cannot be described is not an error here
+        logger.debug("no layout for %s: %s", path, exc)
+        layout = None
+    if layout is not None:
+        held = {
+            "axes": layout.axes,
+            "stored_shape": list(layout.shape),
+            "axes_guessed": layout.guessed,
+            "channels": layout.n_channels,
+            "channel_names": [layout.channel_label(i) for i in range(layout.n_channels)],
+            "time_points": layout.n_times,
+            "scenes": layout.n_scenes,
+            "voxel_size_xyz": None if layout.voxel_size is None else list(layout.voxel_size),
+            "unit": layout.unit,
+        }
     return {
+        **held,
         "path": str(path),
         "shape_zyx": tuple(int(s) for s in arr.shape),
         "dtype": str(arr.dtype),
@@ -627,6 +350,16 @@ def volume_info(path: str | os.PathLike) -> dict:
 # ---------------------------------------------------------------------------
 # Lazy (streaming) provider
 # ---------------------------------------------------------------------------
+
+
+def _per_volume_kwargs(load_kwargs, n: int) -> list[dict]:
+    """``load_kwargs`` as one dict per volume: a single dict is shared, a sequence is taken as given."""
+    if load_kwargs is None or isinstance(load_kwargs, dict):
+        return [dict(load_kwargs or {}) for _ in range(n)]
+    out = [dict(kw or {}) for kw in load_kwargs]
+    if len(out) != n:
+        raise ValueError(f"load_kwargs lists {len(out)} entries for {n} volumes")
+    return out
 
 
 class FileVolumeProvider:
@@ -649,6 +382,9 @@ class FileVolumeProvider:
     missing reference always did. On a cloud drive that has not synced the files,
     reading the headers downloads them before the first frame starts (the run
     reads them all anyway); a slow read is logged with the reason.
+
+    ``load_kwargs`` are :func:`load_volume`'s options: one dict for every volume, or one per volume
+    (a channel of each file, the time points of one file as the frames of the sequence).
     """
 
     def __init__(
@@ -657,7 +393,7 @@ class FileVolumeProvider:
         voi: VOIRange | None = None,
         mask_paths: Iterable[str | os.PathLike | None] | None = None,
         cache_size: int = 2,
-        load_kwargs: dict | None = None,
+        load_kwargs: dict | Sequence[dict | None] | None = None,
         masks: list | None = None,
     ) -> None:
         self._paths = [Path(p) for p in paths]
@@ -670,15 +406,17 @@ class FileVolumeProvider:
         self._masks = list(masks) if masks is not None else None
         if self._masks is not None and len(self._masks) != len(self._paths):
             raise ValueError("masks must match the number of volumes")
-        self._load_kwargs = dict(load_kwargs or {})
+        self._kwargs = _per_volume_kwargs(load_kwargs, len(self._paths))
+        # a mask file is one volume: it takes the reader options of its frame, not the channel or time point
+        self._mask_kwargs = [{k: v for k, v in kw.items() if k not in SELECTION_KEYS} for kw in self._kwargs]
         self._cache: OrderedDict[int, NDArray[np.float32]] = OrderedDict()
         self._mask_cache: OrderedDict[int, NDArray[np.bool_] | None] = OrderedDict()
         self._cache_size = max(1, int(cache_size))
         # the headers first: a mismatch is refused before even the reference is read
-        ref_header = read_volume_shape(self._paths[0], **self._load_kwargs)
+        ref_header = read_volume_shape(self._paths[0], **self._kwargs[0])
         if ref_header is not None:
             self._check_shapes(ref_header)
-        first = load_volume(self._paths[0], **self._load_kwargs)
+        first = load_volume(self._paths[0], **self._kwargs[0])
         self._shape: tuple[int, int, int] = tuple(int(s) for s in first.shape)  # type: ignore[assignment]
         if ref_header is None:
             self._check_shapes(self._shape)
@@ -699,8 +437,8 @@ class FileVolumeProvider:
         A drawn mask replaces the mask file of its frame, so it is the one checked there.
         """
         problems: list[str] = []
-        for p in self._paths[1:]:
-            shape = self._header_shape(p)
+        for i, p in enumerate(self._paths[1:], start=1):
+            shape = self._header_shape(p, self._kwargs[i])
             if shape is not None and shape != ref_shape:
                 problems.append(f"{p.name}: {shape_text(shape)}")
         read: dict[Path, tuple[int, int, int] | None] = {}
@@ -714,16 +452,16 @@ class FileVolumeProvider:
             path = self._mask_paths[i] if self._mask_paths is not None else None
             if path is None or path in read:
                 continue
-            read[path] = shape = self._header_shape(path)
+            read[path] = shape = self._header_shape(path, self._mask_kwargs[i])
             if shape is not None and shape != ref_shape:
                 problems.append(f"mask {path.name}: {shape_text(shape)}")
         if problems:
             raise VolumeShapeError(_mismatch_message(self._paths[0], ref_shape, problems))
 
-    def _header_shape(self, path: Path) -> tuple[int, int, int] | None:
+    def _header_shape(self, path: Path, kwargs: dict) -> tuple[int, int, int] | None:
         """:func:`read_volume_shape` with the provider's options; a slow read says why the run has not started."""
         t0 = time.perf_counter()
-        shape = read_volume_shape(path, **self._load_kwargs)
+        shape = read_volume_shape(path, **kwargs)
         elapsed = time.perf_counter() - t0
         if elapsed >= SLOW_HEADER_READ_S:
             logger.info(
@@ -752,7 +490,7 @@ class FileVolumeProvider:
         if idx in self._cache:
             self._cache.move_to_end(idx)
             return self._cache[idx]
-        raw = load_volume(self._paths[idx], **self._load_kwargs)
+        raw = load_volume(self._paths[idx], **self._kwargs[idx])
         if tuple(raw.shape) != self._shape:  # a file the header could not size, or one changed since
             raise VolumeShapeError(
                 _mismatch_message(self._paths[0], self._shape, [f"{self._paths[idx].name}: {shape_text(raw.shape)}"])
@@ -783,7 +521,7 @@ class FileVolumeProvider:
         if idx in self._mask_cache:
             self._mask_cache.move_to_end(idx)
             return self._mask_cache[idx]
-        m = load_volume(self._mask_paths[idx], **self._load_kwargs)
+        m = load_volume(self._mask_paths[idx], **self._mask_kwargs[idx])
         mask = np.asarray(m) > (127 if np.issubdtype(m.dtype, np.integer) and m.max() > 1 else 0)
         if mask.shape != self._shape:
             raise VolumeShapeError(

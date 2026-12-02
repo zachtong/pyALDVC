@@ -31,6 +31,8 @@ from ..app_state import AppState
 from ..icons import tool_button
 from ..mask_editor import MaskOp
 from ..mask_editor import mask_coverage as _coverage
+from ..theme import current_colors
+from ..theme_manager import connect_theme
 from ..widgets import guard_wheel
 
 TOOLS = ("none", "rectangle", "ellipse", "polygon", "brush")
@@ -105,6 +107,10 @@ class MaskToolbar(QWidget):
         self._btn = {k: tool_button(k) for k in EDIT_BUTTONS}
         self._labels = {k: QLabel() for k in ("tool", "mode", "depth", "to", "radius", "target")}
         self._labels["to"].setText("-")
+        # which frame a drawing goes to: users took the frame on screen for the reference and drew the region of
+        # interest on a deformed frame, where a mask only hides that frame's voxels
+        self.drawing_on = QLabel()
+        self.drawing_on.setWordWrap(True)
         self._status = QLabel()
         self._status.setObjectName("hint")
         # the row must never widen the column: the hint takes what is left and is elided by the tooltip
@@ -150,13 +156,15 @@ class MaskToolbar(QWidget):
         row4.addWidget(self._btn_copy_all)
         row4.addWidget(self.show_mask)
         row4.addWidget(self._status, 1)
+        layout.addWidget(self.drawing_on)
         for row in (row1, row2, row_depth, row3, row4):
             layout.addLayout(row)
         for key in ("tool", "mode", "depth", "target"):
             self._labels[key].setFixedWidth(58)
         guard_wheel(self)
 
-        self._btn["auto"].clicked.connect(self._on_auto)
+        self._finder_dialog = None  # the automatic-mask tool window, created when first opened
+        self._btn["auto"].clicked.connect(self._on_auto_clicked)
         self._state.auto_mask_state.connect(self._on_auto_state)
         self._state.save_mask_state.connect(self._on_save_state)
         self._btn["undo"].clicked.connect(self._state.undo_mask)
@@ -177,6 +185,7 @@ class MaskToolbar(QWidget):
         self._state.mask_changed.connect(self.refresh)
         self._state.volumes_changed.connect(self.refresh)
         self._state.current_frame_changed.connect(lambda _i: self.refresh())
+        connect_theme(lambda _name: self._update_drawing_on())
         self.retranslate_ui()
         self.refresh()
 
@@ -235,6 +244,7 @@ class MaskToolbar(QWidget):
 
     def _on_target_index(self, index: int) -> None:
         self._state.set_mask_display(target=TARGETS[index])
+        self._update_drawing_on()
         self.settings_changed.emit()
 
     def _on_copy_all(self) -> None:
@@ -247,10 +257,29 @@ class MaskToolbar(QWidget):
         self._state.log(self.tr("Mask copied to all {n} frames (undo reverses it).").format(n=len(self._state.volumes)))
 
     # ------------------------------------------------------------------ actions
+    def _on_auto_clicked(self) -> None:
+        """The automatic-mask window; while the intensity threshold is being computed the button reads
+        Cancel and does that."""
+        if self._state.auto_mask_running():
+            self._on_auto()
+            return
+        self.open_finder()
+
+    def open_finder(self):
+        """Show the automatic-mask tool window (regions without texture, or the sample against its background)."""
+        from ..dialogs.mask_finder_dialog import MaskFinderDialog
+
+        if self._finder_dialog is None:
+            self._finder_dialog = MaskFinderDialog(self._state, self.window())
+        self._finder_dialog.show()
+        self._finder_dialog.raise_()
+        self._finder_dialog.activateWindow()
+        return self._finder_dialog
+
     def _on_auto(self) -> None:
         """Mask from the intensity of the current frame: Otsu threshold, holes filled, largest component kept.
 
-        The work runs on a worker thread; while it does, this button reads Cancel and does that.
+        The work runs on a worker thread; while it does, the automatic-mask button reads Cancel and does that.
         """
         if self._state.auto_mask_running():
             self._state.cancel_auto_mask()
@@ -263,7 +292,9 @@ class MaskToolbar(QWidget):
             worker.progress.connect(self._on_auto_progress)
 
     def _on_auto_progress(self, _fraction: float, stage: str) -> None:
-        self._status.setText(self.tr("Automatic mask: {stage}").format(stage=stage))
+        from ..dialogs.mask_finder_dialog import stage_text
+
+        self._status.setText(self.tr("Automatic mask: {stage}").format(stage=stage_text(self, stage)))
 
     def _on_auto_state(self, state: str) -> None:
         """Start: the button becomes Cancel and the other edits wait. End: the buttons come back."""
@@ -311,7 +342,34 @@ class MaskToolbar(QWidget):
         self.refresh()
 
     # ------------------------------------------------------------------ view
+    def _update_drawing_on(self) -> None:
+        """Say which frame a drawing goes to, and what a mask there does."""
+        volumes = self._state.volumes
+        if not volumes:
+            self.drawing_on.setText("")
+            self.drawing_on.setVisible(False)
+            return
+        frame = min(self._state.current_frame, len(volumes) - 1)
+        name = volumes[frame].name
+        colors = current_colors()
+        if getattr(self._state, "mask_target", "current") == "all":
+            text = self.tr("Drawing on every frame: the region of interest (frame 0) and the masks of the other frames.")
+            colour = colors.TEXT_SECONDARY
+        elif frame == 0:
+            text = self.tr("Drawing on frame 0 ({name}): the region of interest of the analysis.").format(name=name)
+            colour = colors.TEXT_SECONDARY
+        else:
+            text = self.tr(
+                "Drawing on frame {n} ({name}), not the reference: this mask only hides voxels of this frame from "
+                "the correlation. The region of interest is drawn on frame 0."
+            ).format(n=frame, name=name)
+            colour = colors.WARNING
+        self.drawing_on.setText(text)
+        self.drawing_on.setStyleSheet(f"color: {colour};")
+        self.drawing_on.setVisible(True)
+
     def refresh(self) -> None:
+        self._update_drawing_on()
         if self.show_mask.isChecked() != bool(self._state.show_mask):  # the state may hide the mask (results)
             self.show_mask.blockSignals(True)
             self.show_mask.setChecked(bool(self._state.show_mask))
@@ -394,7 +452,7 @@ class MaskToolbar(QWidget):
             self.tr("Copy to all frames: give every frame this frame's mask (the undo button reverses it)")
         )
         tips = {
-            "auto": self.tr("Automatic mask: Otsu threshold on the intensity, holes filled, largest component kept"),
+            "auto": self.tr("Automatic mask: find the regions without texture, or the sample against its background..."),
             "undo": self.tr("Undo"),
             "redo": self.tr("Redo"),
             "invert": self.tr("Invert"),
@@ -406,4 +464,6 @@ class MaskToolbar(QWidget):
         for key, text in tips.items():
             self._btn[key].setToolTip(text)
         self.show_mask.setText(self.tr("Show mask"))
+        if self._finder_dialog is not None:
+            self._finder_dialog.retranslate_ui()
         self.refresh()

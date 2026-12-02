@@ -134,12 +134,15 @@ def test_bundle_and_memory_model(affine_pair):
     assert stored.gx.shape == fn.shape and fly.gx.shape == (1, 1, 1)
     with pytest.raises(ValueError):
         build_reference_bundle(fn, None, "sometimes")
-    m_s = memory_model((1000, 1000, 1000), "stored")
-    m_f = memory_model((1000, 1000, 1000), "on_the_fly")
+    m_s = memory_model((1000, 1000, 1000), "stored", "cubic")
+    m_f = memory_model((1000, 1000, 1000), "on_the_fly", "cubic")
     # two normalised volumes + the gradients; no mask means no mask volume, only a 1x1x1 placeholder
     assert m_s["bytes_per_voxel"] == 20.0 and m_f["bytes_per_voxel"] == 8.0
     assert m_s["total_gb"] == pytest.approx(20.0)
-    assert memory_model((1000, 1000, 1000), "stored", masked=True)["bytes_per_voxel"] == 25.0  # mask + masked copy
+    # the default interpolation is the cubic B-spline, which keeps a coefficient array of the deformed volume
+    assert memory_model((1000, 1000, 1000), "stored")["bytes_per_voxel"] == 24.0
+    assert memory_model((1000, 1000, 1000), "stored", dvcpara_default().interp_method)["bytes_per_voxel"] == 24.0
+    assert memory_model((1000, 1000, 1000), "stored", "cubic", masked=True)["bytes_per_voxel"] == 25.0  # mask + masked copy
     assert memory_model((10, 10, 10), "stored", "bspline", masked=True)["bytes_per_voxel"] == 29.0
     with pytest.raises(ValueError):
         dvcpara_default(gradient_mode="fast")

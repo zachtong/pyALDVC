@@ -11,6 +11,7 @@ result. Neither touches the main window's display settings.
 from __future__ import annotations
 
 import logging
+import math
 import traceback
 from dataclasses import replace
 
@@ -51,8 +52,23 @@ STRAIN_METHODS = ("plane_fit", "fem", "fd", "direct")
 STRAIN_TYPES = ("infinitesimal", "green_lagrange", "euler_almansi", "hencky")
 COLORMAPS = ("turbo", "viridis", "plasma", "inferno", "magma", "coolwarm", "RdBu_r", "jet", "gray")
 SIDEBAR_WIDTH = 330
+RANGE_DECIMALS = 4  # decimals of the colour-limit boxes
+MAX_RANGE_DECIMALS = 9
 
-__all__ = ["StrainWindow", "STRAIN_METHODS", "STRAIN_TYPES"]
+__all__ = ["StrainWindow", "STRAIN_METHODS", "STRAIN_TYPES", "range_decimals"]
+
+
+def range_decimals(lo: float, hi: float) -> int:
+    """Decimals the colour-limit boxes need to hold ``lo`` and ``hi`` with two digits of their span.
+
+    A strain field that is uniform to 1e-5 has limits such as 0.009957 and 0.010005: at four decimals
+    both read 0.0100 and the manual range is empty.
+    """
+    span = abs(float(hi) - float(lo))
+    if not math.isfinite(span) or span <= 0.0:
+        return RANGE_DECIMALS
+    need = math.ceil(-math.log10(span)) + 1
+    return int(min(max(need, RANGE_DECIMALS), MAX_RANGE_DECIMALS))
 
 
 class StrainCancelled(Exception):
@@ -228,8 +244,8 @@ class StrainWindow(QMainWindow):
         self.colormap = combo(list(COLORMAPS))
         self.auto_range = QCheckBox()
         self.auto_range.setChecked(True)
-        self.vmin = dspin(-1e9, 1e9, 4)
-        self.vmax = dspin(-1e9, 1e9, 4)
+        self.vmin = dspin(-1e9, 1e9, RANGE_DECIMALS)
+        self.vmax = dspin(-1e9, 1e9, RANGE_DECIMALS)
         self.vmin.setEnabled(False)
         self.vmax.setEnabled(False)
         self.layout_combo = combo([])
@@ -592,6 +608,10 @@ class StrainWindow(QMainWindow):
             lo, hi = self.canvas.last_clim
             self._updating = True
             try:
+                decimals = range_decimals(lo, hi)  # enough digits to keep the two limits apart
+                for box in (self.vmin, self.vmax):
+                    box.setDecimals(decimals)
+                    box.setSingleStep(10.0 ** (-decimals))
                 self.vmin.setValue(lo)
                 self.vmax.setValue(hi)
             finally:

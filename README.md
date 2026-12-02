@@ -107,7 +107,11 @@ Foam data courtesy of NIST (Landauer et al., *Sci. Data* 10, 356, 2023).</sub>
     <td valign="top"><b>3-D view and animations</b><br>Field slices, node points, nested iso-surfaces, the deformed node grid and arrows; orbits and sweeps recorded as GIF, PNG frames or MP4.</td>
   </tr>
   <tr>
-    <td valign="top"><b>Formats</b><br>TIFF, MATLAB, NumPy, HDF5, NIfTI, NRRD, DICOM in; NumPy, MATLAB, CSV, ParaView, PDF out.</td>
+    <td valign="top"><b>Import</b><br>Multi-channel and time-lapse files open in a dialog that shows what they hold: pick the channel, the time points and the scene, and take the voxel size the file records.</td>
+    <td valign="top"><b>Automatic mask</b><br>Finds the regions that cannot be tracked (voids, inclusions, featureless zones) from the local texture and proposes them; click to keep or exclude, or teach it by painting a few strokes.</td>
+  </tr>
+  <tr>
+    <td valign="top"><b>Formats</b><br>TIFF (ImageJ, OME), MATLAB, NumPy, HDF5, NIfTI, NRRD, DICOM, and the microscope files of Imaris, Nikon, Zeiss, Leica and Olympus in; NumPy, MATLAB, CSV, ParaView, PDF out.</td>
     <td valign="top"><b>Sessions, batch, command line</b><br>Save sessions with the results and every setting (found again when the project moves), queue batches, resume from checkpoints, or script it with <code>al-dvc</code> and <code>al_dvc.run_aldvc</code>.</td>
   </tr>
 </table>
@@ -153,8 +157,8 @@ rotation reads as false strain. A closed-form rigid fit removes it and reveals t
 | GPU against CPU | typically below 10<sup>−5</sup> voxel |
 | Masked 1024³ pair | about 14 GB of volume memory, from the memory model (was 53 GB) |
 
-<sub>Synthetic rows: RMS error of each displacement component at the interior nodes, subset 16, step 8 voxels, default
-settings. Confocal rows: subset 32, step 8 voxels, with the settings of the MATLAB example run. Tested on Python 3.10,
+<sub>Synthetic rows: RMS error of each displacement component at the interior nodes, subset 16, step 8 voxels, the
+default settings of 1.2 (cubic interpolation; from 1.3 the default is the cubic B-spline). Confocal rows: subset 32, step 8 voxels, with the settings of the MATLAB example run. Tested on Python 3.10,
 3.11 and 3.12 on every push to main.</sub>
 
 <details>
@@ -165,7 +169,7 @@ settings. Confocal rows: subset 32, step 8 voxels, with the settings of the MATL
 |---|---|---|
 | Interface | scripts | desktop application in 7 languages, command line, Python library |
 | GPU | – | NVIDIA CUDA, one install flag |
-| Region of interest | box | masks drawn on the slices, automatic masks, per-frame masks |
+| Region of interest | box | masks drawn on the slices, regions without texture found automatically or taught by painting, per-frame masks |
 | Subset size | by hand | suggested by texture analysis of the scan |
 | Cracks and holes | subsets and smoothing reach across them | masked cracks and holes split the subsets and the node grid |
 | Strain and statistics | in the run; mean and std of uniform strain | own window: 4 methods × 4 measures, regions, confidence intervals, series over frames, profiles, extensometer, noise floor, rigid-body motion removed |
@@ -185,7 +189,9 @@ al-dvc
 
 `pip install "al-dvc[gpu]"` in place of the third line adds NVIDIA GPU support; it needs the NVIDIA driver, not the
 CUDA Toolkit. The last command opens the application, and `al-dvc --self-test` checks the install. Optional:
-`nibabel`, `pynrrd` and `pydicom` read NIfTI, NRRD and DICOM; `imageio` with `imageio-ffmpeg` records MP4.
+`nibabel`, `pynrrd` and `pydicom` read NIfTI, NRRD and DICOM; `imageio` with `imageio-ffmpeg` records MP4;
+`pip install "al-dvc[microscopy]"` reads Nikon `.nd2`, Zeiss `.czi`, Leica `.lif` and Olympus `.oib` / `.oif` / `.oir`
+files (Imaris `.ims` needs nothing extra; `.czi` and `.oir` need Python 3.12 or newer).
 
 **Update** to the latest release in the same environment:
 

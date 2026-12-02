@@ -457,7 +457,8 @@ class ParamPanel(QWidget):
                 "full resolution. Zero: start from no displacement. Previous frame: reuse the last frame's result."
             ),
             "interp": self.tr(
-                "Sub-voxel interpolation of the deformed volume: cubic (default), B-spline (smoother), linear (fastest)."
+                "Sub-voxel interpolation of the deformed volume: B-spline (default, most accurate), "
+                "cubic (as in the MATLAB code), linear (fastest)."
             ),
             "reference_mode": self.tr(
                 "Accumulative: every frame is correlated with the first (total displacement). "

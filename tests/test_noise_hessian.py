@@ -152,21 +152,33 @@ def test_a_clean_reference_converges_with_the_default():
     """Noise in the deformed volume only -- a clean or averaged reference, or the DVC Challenge noise-floor test
     (noise added to a copy of the reference). The correction takes the residual for noise shared by both volumes
     and shortens the Hessian of a clean reference: the steps overshoot and most subsets stalled. The default
-    plain steps converge everywhere; the option still stalls many subsets, which is why it is off."""
+    plain steps converge everywhere; the option still stalls many subsets, which is why it is off.
+
+    Checked with the default interpolation (cubic B-spline) and with the cubic convolution of the MATLAB ALDVC.
+    The 80 % bound on the option was set with the cubic convolution and holds there in both modes (14 % and 60 %
+    converge). With the B-spline it holds for Local DVC (16 %); the ADMM passes then rescue more subsets, 80-85 %
+    converge, so that one case is bounded at 90 %: a fifth of the subsets lost where the plain steps lose none."""
     ref = generate_speckle_volume(SHAPE, sigma=2.0, seed=23).astype(np.float64)
     ref = 255.0 * (ref - ref.min()) / (ref.max() - ref.min())
     rng = np.random.default_rng(11)
     dfm = np.clip(ref + rng.normal(0.0, 0.02 * 255.0, ref.shape), 0, 255)  # a static pair, true displacement 0
     ref = np.clip(ref, 0, 255)
     base = dict(winsize=16, winstepsize=8, search_radius=4, backend="numba", verbose=False)
-    for global_step in (False, True):  # Local DVC, and AL-DVC with its 3-DOF ADMM passes
-        para = dvcpara_default(**base, use_global_step=global_step)
-        fr = run_aldvc(para, [ref, dfm], compute_strain=False).result_disp[0]
-        on = dvcpara_default(**base, use_global_step=global_step, icgn_noise_hessian=True)
-        fr_on = run_aldvc(on, [ref, dfm], compute_strain=False).result_disp[0]
-        assert np.mean(fr.status == STATUS_CONVERGED) > 0.97, global_step
-        assert np.mean(fr_on.status == STATUS_CONVERGED) < 0.8, global_step
-        assert np.median(np.linalg.norm(fr.U, axis=1)) < 0.06  # the noise floor of a 2 % one-sided noise
+    assert dvcpara_default(**base).interp_method == "bspline"
+    for interp in ("bspline", "cubic"):
+        for global_step in (False, True):  # Local DVC, and AL-DVC with its 3-DOF ADMM passes
+            case = (interp, global_step)
+            kw = dict(base, use_global_step=global_step, interp_method=interp)
+            fr = run_aldvc(dvcpara_default(**kw), [ref, dfm], compute_strain=False).result_disp[0]
+            on = dvcpara_default(**kw, icgn_noise_hessian=True)
+            fr_on = run_aldvc(on, [ref, dfm], compute_strain=False).result_disp[0]
+            converged = np.mean(fr.status == STATUS_CONVERGED)
+            converged_on = np.mean(fr_on.status == STATUS_CONVERGED)
+            assert converged > 0.97, case
+            assert np.median(np.linalg.norm(fr.U, axis=1)) < 0.06, case  # the noise floor of a 2 % one-sided noise
+            stall_bound = 0.9 if (interp == "bspline" and global_step) else 0.8
+            assert converged_on < stall_bound, case
+            assert converged_on < converged - 0.1, case
 
 
 def test_the_default_is_the_plain_step_in_every_pass(noisy):

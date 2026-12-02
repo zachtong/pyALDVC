@@ -1,9 +1,12 @@
 """Volume I/O and preprocessing."""
 
+from .layout import LUMINANCE, VolumeLayout, VolumeSelection
 from .volume_io import (
     FileVolumeProvider,
+    inspect_volume,
     load_volume,
     load_volumes,
+    read_volume_shape,
     resolve_volume_paths,
     save_volume,
     volume_info,
@@ -22,8 +25,13 @@ from .volume_ops import (
 
 __all__ = [
     "FileVolumeProvider",
+    "LUMINANCE",
+    "VolumeLayout",
+    "VolumeSelection",
+    "inspect_volume",
     "load_volume",
     "load_volumes",
+    "read_volume_shape",
     "resolve_volume_paths",
     "save_volume",
     "volume_info",

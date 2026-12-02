@@ -76,7 +76,10 @@ class DVCPara:
     icgn_patience: int = 5  # stop a node after this many iterations without improvement of the
     # ZNCC (12-DOF) or of the step norm (3-DOF); 0 disables
     icgn_max_iter: int = 100
-    interp_method: Literal["cubic", "bspline", "linear"] = "cubic"
+    # "bspline": cubic B-spline on pre-filtered coefficients (default; +4 bytes/voxel for the coefficients)
+    # "cubic":   Keys cubic convolution, what the MATLAB ALDVC samples with (``ba_interp3``)
+    # "linear":  trilinear (fastest)
+    interp_method: Literal["cubic", "bspline", "linear"] = "bspline"
     subset_stride: int = 1  # sample every k-th subset voxel along each axis (k^3 fewer voxels per iteration)
     # Gauss-Newton steps with the noise-corrected Hessian: about half the iterations on noisy scans, same answer.
     # It assumes both scans carry comparable noise; with a clearly cleaner reference (an averaged scan, synthetic

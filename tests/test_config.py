@@ -16,6 +16,9 @@ def test_defaults_are_valid():
     assert isinstance(p, DVCPara)
     assert p.winsize == (32, 32, 32)
     assert p.winstepsize == (16, 16, 16)
+    assert p.interp_method == "bspline"  # cubic B-spline on pre-filtered coefficients
+    assert para_from_dict({}).interp_method == "bspline"  # a config that does not name it gets the default
+    assert para_from_dict({"interp_method": "cubic"}).interp_method == "cubic"  # a stored choice is kept
 
 
 def test_scalar_broadcast():

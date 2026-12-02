@@ -100,12 +100,22 @@ def check_mini_run() -> str:
 
 
 def check_view3d() -> str:
-    """Off-screen pyvista render (optional dependency: reported, never a failure, when missing)."""
-    from .view3d_scene import import_error
+    """Off-screen pyvista render, and every VTK module pyvista loads on demand.
 
-    reason = import_error()
+    pyvista and pyvistaqt are required dependencies, so a missing one is a failure: the portable bundle of
+    1.2.1 lacked VTK modules, its 3-D tab could not start, and this check, which took pyvista for optional,
+    reported it as passed.
+    """
+    from . import view3d_scene
+
+    reason = view3d_scene.import_error()
     if reason is not None:
-        return f"pyvista not available ({reason}); pip install pyvista pyvistaqt"
+        raise CheckFailed(f"pyvista cannot be imported ({reason})")
+    missing = view3d_scene.missing_vtk_modules()
+    if missing:
+        shown = ", ".join(m.removeprefix("vtkmodules.") for m in missing[:8])
+        more = f" and {len(missing) - 8} more" if len(missing) > 8 else ""
+        raise CheckFailed(f"{len(missing)} VTK module(s) pyvista loads on demand cannot be imported: {shown}{more}")
     import pyvista as pv
     from vtkmodules.vtkCommonCore import vtkVersion  # the 'vtk' facade package is not bundled
 
@@ -115,7 +125,8 @@ def check_view3d() -> str:
     pl.close()
     if img is None or img.std() < 1.0:
         raise CheckFailed("off-screen render produced a blank image")
-    return f"pyvista {pv.__version__}, VTK {vtkVersion.GetVTKVersion()}, off-screen render ok"
+    n = len(view3d_scene.pyvista_lazy_modules())
+    return f"pyvista {pv.__version__}, VTK {vtkVersion.GetVTKVersion()}, {n} VTK modules present, off-screen render ok"
 
 
 def check_cuda() -> str:

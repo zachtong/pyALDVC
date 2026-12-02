@@ -9,8 +9,8 @@ from matplotlib.collections import LineCollection
 from matplotlib.colors import ListedColormap, Normalize
 from matplotlib.figure import Figure
 from matplotlib.patches import Ellipse, Rectangle
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from al_dvc.core.config import length_unit
 from al_dvc.export.export_utils import field_array
@@ -30,6 +30,7 @@ from ..app_state import AppState
 from ..flow_layout import ElidedLabel, flow_group, flow_row
 from ..lattice_preview import describe, layer_segments, nearest_node, plan_from_result, plan_lattice, subset_rect
 from ..mask_editor import MaskOp
+from ..mask_finder import EXCLUDED, KEPT
 from ..names import field_name
 from ..theme import current_colors
 from ..theme_manager import connect_theme
@@ -39,6 +40,10 @@ PLANE_OF_AXIS = ("xy", "xz", "yz")  # axes[0], axes[1], axes[2]
 NORMAL_OF_PLANE = {"xy": "z", "xz": "y", "yz": "x"}
 MASK_TINT = ListedColormap([[1.0, 0.25, 0.25, 1.0]])
 MASK_EDGE = "#ff5555"
+# candidate regions of the mask search: the ones to exclude in the mask's red, the ones kept in amber
+CANDIDATE_TINT = ListedColormap([[1.0, 0.72, 0.1, 1.0], [1.0, 0.25, 0.25, 1.0]])
+CANDIDATE_EDGE = {KEPT: "#ffb81a", EXCLUDED: "#ff5555"}
+CANDIDATE_ALPHA = {KEPT: 0.30, EXCLUDED: 0.50}
 PREVIEW_COLOR = "#ffd166"
 LATTICE_COLOR = "#7dd3fc"  # the node grid: light and clearly visible, but thin enough to read the image through it
 LATTICE_WIDTH = 1.3
@@ -46,11 +51,29 @@ LATTICE_ALPHA = 0.9
 HOVER_COLOR = "#f8fafc"  # the subset of the node under the pointer
 LATTICE_ON_PLANE = 0.5  # voxels: a lattice layer this close to the slice is drawn at full strength
 BRUSH_MIN_MOVE = 0.5  # voxels between recorded stroke points
-LEFT, RIGHT = 1, 3
+# the node grid is drawn on a pane only where its lines are at least this far apart on screen: closer, they hide
+# the field under them (at a node step of 1 voxel the field looked like one flat colour)
+LATTICE_MIN_PIXELS = 5.0
+PAINT_MIN_MOVE = 1.0  # voxels between the recorded points of a teaching stroke
+STROKE_COLOR = {1: "#ff3fd0", 2: "#3fdc5a"}  # leave out: magenta, keep: green (al_dvc.mask.painted classes)
+STROKE_ALPHA = 0.55
+STROKE_GID = "pyaldvc-paint-stroke"
+LEFT, MIDDLE, RIGHT = 1, 2, 3
+ZOOM_STEP = 1.25  # one notch of the wheel
+MIN_VIEW_VOXELS = 8.0  # the closest view shows this many voxels along an axis
+AXES_OF_PLANE = {"xy": ("x", "y"), "xz": ("x", "z"), "yz": ("y", "z")}  # (horizontal, vertical)
 LAYOUTS = ("row", "column", "grid")  # three slices side by side, stacked, or XY / XZ left and YZ top-right
 
 
 POINT_DECIMALS = 2  # voxel coordinates of a gesture are kept to 0.01 voxel: the display round trip adds pixel noise
+
+
+NEAREST_BELOW = 160  # a view of fewer voxels than this across is drawn as voxels, not smoothed
+
+
+def _extent(hs: slice, vs: slice) -> list[float]:
+    """Image extent of the voxels ``hs`` (horizontal) by ``vs`` (vertical): voxel centres are integers."""
+    return [hs.start - 0.5, hs.stop - 0.5, vs.start - 0.5, vs.stop - 0.5]
 
 
 def _voxel_point(event) -> tuple[float, float]:
@@ -108,6 +131,20 @@ class SliceViewer(QWidget):
         self.mask_tools = MaskToolbar(state)
         # drawing gesture in progress: plane, shape, points (h, v), preview artists
         self._gesture: dict | None = None
+        # teaching stroke in progress: plane, index, points (h, v), label, radius, preview artists
+        self._paint: dict | None = None
+        # the part of the volume on screen: visible (lo, hi) per axis in voxel coordinates; an axis that is not
+        # there shows whole. One box for the three planes, so zooming on a region in one narrows the others to it.
+        self._zoom: dict[str, tuple[float, float]] = {}
+        self._zoom_shape: tuple | None = None
+        self._candidates_drawn = None  # what the candidate overlay showed at the last redraw
+        self._pan: dict | None = None
+        self._view_timer = QTimer(self)  # a drag asks for many redraws: one per pass of the event loop
+        self._view_timer.setSingleShot(True)
+        self._view_timer.setInterval(0)
+        self._view_timer.timeout.connect(self._view_changed)
+        self.fit_button = QPushButton()
+        self.fit_button.setEnabled(False)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -117,6 +154,7 @@ class SliceViewer(QWidget):
             flow_group(self._background_label, self.background_frame),
             flow_group(self._layout_label, self.layout_combo),
             self.equal_scale,
+            self.fit_button,
             None,
             self.show_mesh,
             self.show_subset,
@@ -152,6 +190,8 @@ class SliceViewer(QWidget):
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_release_event", self._on_release)
         self.canvas.mpl_connect("key_press_event", self._on_key)
+        self.canvas.mpl_connect("scroll_event", self._on_scroll)
+        self.fit_button.clicked.connect(self.reset_view)
         self.canvas.mpl_connect("axes_leave_event", lambda _e: self._set_hover(None, None))
         self.canvas.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.background_frame.currentIndexChanged.connect(self._on_background_frame)
@@ -167,6 +207,9 @@ class SliceViewer(QWidget):
         self._state.results_changed.connect(self.redraw)
         self._state.display_changed.connect(self._on_display_changed)
         self._state.mask_changed.connect(self.redraw)
+        self._state.finder.changed.connect(self._on_candidates_changed)
+        self._state.finder.strokes_changed.connect(self.redraw)
+        self._state.finder.tool_changed.connect(self._cancel_paint)
         self._state.params_changed.connect(self.redraw)
         connect_theme(self._on_theme_changed)
         self.retranslate_ui()
@@ -301,6 +344,10 @@ class SliceViewer(QWidget):
         self._volume_index = idx
         self._vmin, self._vmax = grey_limits(self._volume)
         nz, ny, nx = self._volume.shape
+        if self._zoom_shape != self._volume.shape:  # a volume of another size: the box of the old one means nothing
+            self._zoom.clear()
+            self._zoom_shape = self._volume.shape
+            self.fit_button.setEnabled(False)
         if reset_sliders:
             for axis, n in (("z", nz), ("y", ny), ("x", nx)):
                 s = self.sliders[axis]
@@ -370,6 +417,7 @@ class SliceViewer(QWidget):
         self._plan = None
         self._hover_key = None
         self._hover_artist = None  # gone with the cleared axes
+        self._candidates_drawn = self._candidates_key()
         if self._volume is None:
             self._plan_cache = None
             self._empty.setText(self._empty_text())
@@ -384,28 +432,33 @@ class SliceViewer(QWidget):
         self._slider_labels["z"].setText(f"z = {iz}")
         self._slider_labels["y"].setText(f"y = {iy}")
         self._slider_labels["x"].setText(f"x = {ix}")
+        # only the part of each slice that is on screen is drawn: zoomed in, the stride falls to one and the
+        # voxels themselves are shown
+        wz, wy, wx = self._window("z"), self._window("y"), self._window("x")
         panes = [
-            (self.axes[0], vol[iz], (nx, ny), "x", "y", f"XY  z = {iz}"),
-            (self.axes[1], vol[:, iy, :], (nx, nz), "x", "z", f"XZ  y = {iy}"),
-            (self.axes[2], vol[:, :, ix], (ny, nz), "y", "z", f"YZ  x = {ix}"),
+            (self.axes[0], vol[iz, wy, wx], (wx, wy), "x", "y", f"XY  z = {iz}"),
+            (self.axes[1], vol[wz, iy, wx], (wx, wz), "x", "z", f"XZ  y = {iy}"),
+            (self.axes[2], vol[wz, wy, ix], (wy, wz), "y", "z", f"YZ  x = {ix}"),
         ]
         overlay = self._field_grid()
         res = self._state.results
-        for ax, img, (w, h), xl, yl, title in panes:
+        for ax, img, (hs, vs), xl, yl, title in panes:
             # a pane is a few hundred pixels wide; sending a 2048^2 slice to it costs matplotlib
             # seconds per frame and nothing that survives the resampling (see region_viewer)
             ax.imshow(
-                decimate_image(img, display_stride((h, w))),
+                decimate_image(img, display_stride(img.shape)),
                 cmap="gray",
                 origin="lower",
                 vmin=self._vmin,
                 vmax=self._vmax,
-                extent=[-0.5, w - 0.5, -0.5, h - 0.5],
+                extent=_extent(hs, vs),
+                interpolation="nearest" if max(img.shape) <= NEAREST_BELOW else None,
             )
             ax.set_title(title, color=c.CANVAS_TEXT, fontsize=8)
             ax.set_xlabel(xl, color=c.CANVAS_TEXT, fontsize=7)
             ax.set_ylabel(yl, color=c.CANVAS_TEXT, fontsize=7)
         self._draw_mask(iz, iy, ix)
+        self._draw_candidates(iz, iy, ix)
         if overlay is not None:
             grid, mesh, label = overlay
             x0, y0, z0 = mesh.x0, mesh.y0, mesh.z0
@@ -456,15 +509,96 @@ class SliceViewer(QWidget):
         self.axes[1].axvline(ix, color=c.ACCENT, lw=0.5, alpha=0.6)
         self.axes[2].axhline(iz, color=c.ACCENT, lw=0.5, alpha=0.6)
         self.axes[2].axvline(iy, color=c.ACCENT, lw=0.5, alpha=0.6)
-        # every pane shows its whole slice: the last imshow (the field overlay) must not zoom the view to itself
-        for ax, _img, (w, h), *_rest in panes:
-            ax.set_xlim(-0.5, w - 0.5)
-            ax.set_ylim(-0.5, h - 0.5)
+        views = [tuple(self.view_range(a) for a in AXES_OF_PLANE[plane]) for plane in PLANE_OF_AXIS]
         if self.equal_scale.isChecked():
-            apply_equal_scale(self.figure, self.axes, [size for _ax, _img, size, *_rest in panes])
+            apply_equal_scale(self.figure, self.axes, [(h[1] - h[0], v[1] - v[0]) for h, v in views])
         else:
             restore_cells(self.axes)
+        # every pane shows its part of the view box: the last imshow (the field overlay) must not zoom the view
+        # to itself, and the equal-scale layout sets limits of its own
+        for ax, (h, v) in zip(self.axes, views):
+            ax.set_xlim(*h)
+            ax.set_ylim(*v)
+        self._draw_strokes(iz, iy, ix)  # last: their width in points needs the final scale of each pane
         self.canvas.draw_idle()
+
+    # ------------------------------------------------------------------ zoom and pan
+    def _axis_length(self, axis: str) -> int:
+        nz, ny, nx = self._volume.shape if self._volume is not None else (1, 1, 1)
+        return {"z": nz, "y": ny, "x": nx}[axis]
+
+    def view_range(self, axis: str) -> tuple[float, float]:
+        """Visible ``(lo, hi)`` along ``axis`` in voxel coordinates; the whole axis is ``(-0.5, n - 0.5)``."""
+        return self._zoom.get(axis, (-0.5, self._axis_length(axis) - 0.5))
+
+    def _window(self, axis: str) -> slice:
+        """The voxels along ``axis`` that the view touches."""
+        lo, hi = self.view_range(axis)
+        n = self._axis_length(axis)
+        first = min(max(int(np.floor(lo + 0.5)), 0), n - 1)
+        return slice(first, min(max(int(np.ceil(hi + 0.5)), first + 1), n))
+
+    def _set_range(self, axis: str, lo: float, hi: float) -> None:
+        """Show ``lo .. hi`` along ``axis``: kept inside the volume, never closer than MIN_VIEW_VOXELS."""
+        n = float(self._axis_length(axis))
+        span = min(max(float(hi) - float(lo), min(MIN_VIEW_VOXELS, n)), n)
+        lo = min(max(float(lo) - 0.5 * (span - (float(hi) - float(lo))), -0.5), n - 0.5 - span)
+        if span >= n - 1e-9:
+            self._zoom.pop(axis, None)
+        else:
+            self._zoom[axis] = (lo, lo + span)
+
+    def zoom_at(self, plane: str, h: float, v: float, factor: float) -> None:
+        """Scale the view of ``plane`` by ``factor`` (below 1: closer) about the point ``(h, v)``, which stays
+        where it is on screen. The other planes follow along the axes they share with this one."""
+        for axis, centre in zip(AXES_OF_PLANE[plane], (float(h), float(v))):
+            lo, hi = self.view_range(axis)
+            self._set_range(axis, centre - (centre - lo) * factor, centre + (hi - centre) * factor)
+        self._view_changed()
+
+    def reset_view(self) -> None:
+        """Show the whole slices again."""
+        self._zoom.clear()
+        self._view_changed()
+
+    def _view_changed(self) -> None:
+        self.fit_button.setEnabled(bool(self._zoom))
+        self.redraw()
+        if self._gesture is not None:  # its preview went with the cleared axes
+            self._gesture["artists"] = []
+            self._update_preview()
+        if self._paint is not None:
+            self._paint["artists"] = []
+            self._update_paint_preview()
+
+    def _on_scroll(self, event) -> None:
+        if self._volume is None:
+            return
+        plane = self._plane_at(event)
+        if plane is None:
+            return
+        step = float(getattr(event, "step", 0) or (1.0 if event.button == "up" else -1.0))
+        self.zoom_at(plane, event.xdata, event.ydata, ZOOM_STEP ** (-step))
+
+    def _start_pan(self, plane: str, event) -> None:
+        ax = self.axes[PLANE_OF_AXIS.index(plane)]
+        inverse = ax.transData.inverted()
+        origin, unit = inverse.transform((0.0, 0.0)), inverse.transform((1.0, 1.0))
+        self._pan = {
+            "plane": plane,
+            "pixel": (float(event.x), float(event.y)),
+            "per_pixel": (float(unit[0] - origin[0]), float(unit[1] - origin[1])),  # voxels per screen pixel
+            "start": [self.view_range(a) for a in AXES_OF_PLANE[plane]],
+        }
+
+    def _move_pan(self, event) -> None:
+        pan = self._pan
+        if pan is None or event.x is None or event.y is None:
+            return
+        moved = (float(event.x) - pan["pixel"][0], float(event.y) - pan["pixel"][1])
+        for axis, (lo, hi), d, per in zip(AXES_OF_PLANE[pan["plane"]], pan["start"], moved, pan["per_pixel"]):
+            self._set_range(axis, lo - d * per, hi - d * per)
+        self._view_timer.start()
 
     def _draw_lattice(self, iz: int, iy: int, ix: int) -> None:
         """The node grid (layer nearest to every slice) and the subset of the crosshair node.
@@ -518,10 +652,19 @@ class SliceViewer(QWidget):
             (self.axes[1], "xz", iy, (float(ix), float(iz))),
             (self.axes[2], "yz", ix, (float(iy), float(iz))),
         )
+        steps = dict(zip("xyz", (float(v) for v in plan.winstepsize)))
+        hidden = False
         for ax, plane, index, crosshair in panes:
             segments, dist = layer_segments(plan, plane, index)
             on_plane = dist <= LATTICE_ON_PLANE
-            if want_grid and len(segments):
+            h_axis, v_axis = AXES_OF_PLANE[plane]
+            if (
+                want_grid
+                and len(segments)
+                and self._grid_spacing_px(ax, plane, steps[h_axis], steps[v_axis]) < LATTICE_MIN_PIXELS
+            ):
+                hidden = True
+            elif want_grid and len(segments):
                 alpha = LATTICE_ALPHA if on_plane else 0.5 * LATTICE_ALPHA
                 ax.add_collection(LineCollection(segments, colors=LATTICE_COLOR, linewidths=LATTICE_WIDTH, alpha=alpha))
             if not want_subset:
@@ -538,6 +681,21 @@ class SliceViewer(QWidget):
             if neighbour is not None and neighbour != node:
                 left, bottom, w, h = subset_rect(plan, plane, neighbour)
                 ax.add_patch(Rectangle((left, bottom), w, h, fill=False, ec=PREVIEW_COLOR, lw=0.8, ls="--", alpha=0.5 * alpha))
+        if hidden:
+            note = self.tr("grid hidden where its lines would be under {px:.0f} px apart: zoom in to see it").format(
+                px=LATTICE_MIN_PIXELS
+            )
+            self._lattice_label.setText(f"{text} · {note}")
+            self._lattice_label.setToolTip(self._lattice_label.text())
+
+    def _grid_spacing_px(self, ax, plane: str, step_h: float, step_v: float) -> float:
+        """Screen pixels between neighbouring grid lines on ``plane``'s pane at the present zoom (the closer of
+        the two directions)."""
+        h_axis, v_axis = AXES_OF_PLANE[plane]
+        h0, h1 = self.view_range(h_axis)
+        v0, v1 = self.view_range(v_axis)
+        box = ax.bbox
+        return min(step_h * box.width / max(h1 - h0, 1e-9), step_v * box.height / max(v1 - v0, 1e-9))
 
     def _set_hover(self, plane: str | None, node: tuple[float, float] | None) -> None:
         """Outline the subset of the node under the pointer (one artist, replaced as the pointer moves)."""
@@ -576,9 +734,14 @@ class SliceViewer(QWidget):
         if mask is None or self._volume is None or mask.shape != self._volume.shape:
             return
         alpha = float(self._state.mask_alpha)
-        for ax, m2d in ((self.axes[0], mask[iz]), (self.axes[1], mask[:, iy, :]), (self.axes[2], mask[:, :, ix])):
-            h, w = m2d.shape
-            stride = display_stride((h, w))
+        wz, wy, wx = self._window("z"), self._window("y"), self._window("x")
+        slices = (
+            (self.axes[0], mask[iz, wy, wx], wx, wy),
+            (self.axes[1], mask[wz, iy, wx], wx, wz),
+            (self.axes[2], mask[wz, wy, ix], wy, wz),
+        )
+        for ax, m2d, hs, vs in slices:
+            stride = display_stride(m2d.shape)
             small = decimate_region(m2d, stride)  # conservative: an excluded voxel keeps its block excluded
             excluded = np.ma.masked_where(small, np.ones(small.shape, dtype=np.float32))
             ax.imshow(
@@ -586,19 +749,205 @@ class SliceViewer(QWidget):
                 cmap=MASK_TINT,
                 origin="lower",
                 alpha=alpha,
-                extent=[-0.5, w - 0.5, -0.5, h - 0.5],
+                extent=_extent(hs, vs),
                 interpolation="nearest",
             )
             if small.any() and not small.all():
                 sv, sh = stride
                 ax.contour(
-                    np.arange(small.shape[1]) * sh,
-                    np.arange(small.shape[0]) * sv,
+                    hs.start + np.arange(small.shape[1]) * sh,
+                    vs.start + np.arange(small.shape[0]) * sv,
                     small.astype(np.float32),
                     levels=[0.5],
                     colors=[MASK_EDGE],
                     linewidths=0.6,
                 )
+
+    def _candidates_key(self):
+        """What the candidate overlay shows: which search result, and which of its regions are excluded."""
+        cand = self._state.finder.visible()
+        return None if cand is None else (id(cand.result), frozenset(cand.excluded))
+
+    def _on_candidates_changed(self) -> None:
+        # applying the candidates changes the mask (one redraw) and then drops them: nothing new to draw
+        if self._candidates_key() != self._candidates_drawn:
+            self.redraw()
+
+    def _draw_candidates(self, iz: int, iy: int, ix: int) -> None:
+        """The candidate regions of the mask search: tinted, outlined, the excluded ones stronger."""
+        cand = self._state.finder.visible()
+        if cand is None or self._volume is None or cand.labels.shape != self._volume.shape:
+            return
+        lut = cand.classes()
+        labels = cand.labels
+        wz, wy, wx = self._window("z"), self._window("y"), self._window("x")
+        slices = (
+            (self.axes[0], labels[iz, wy, wx], wx, wy),
+            (self.axes[1], labels[wz, iy, wx], wx, wz),
+            (self.axes[2], labels[wz, wy, ix], wy, wz),
+        )
+        for ax, l2d, hs, vs in slices:
+            sv, sh = display_stride(l2d.shape)
+            small = lut[l2d[::sv, ::sh]]
+            if not small.any():
+                continue
+            for cls in (KEPT, EXCLUDED):
+                part = small == cls
+                if not part.any():
+                    continue
+                ax.imshow(
+                    np.ma.masked_where(~part, np.full(small.shape, cls, dtype=np.float32)),
+                    cmap=CANDIDATE_TINT,
+                    vmin=KEPT,
+                    vmax=EXCLUDED,
+                    origin="lower",
+                    alpha=CANDIDATE_ALPHA[cls],
+                    extent=_extent(hs, vs),
+                    interpolation="nearest",
+                )
+                if not part.all():
+                    ax.contour(
+                        hs.start + np.arange(small.shape[1]) * sh,
+                        vs.start + np.arange(small.shape[0]) * sv,
+                        part.astype(np.float32),
+                        levels=[0.5],
+                        colors=[CANDIDATE_EDGE[cls]],
+                        linewidths=0.9,
+                    )
+
+    def _voxel_at(self, plane: str, event) -> tuple[int, int, int]:
+        """``(z, y, x)`` of the voxel under the pointer on ``plane``, clipped to the volume."""
+        iz, iy, ix = self.slice_indices()
+        h, v = int(round(float(event.xdata))), int(round(float(event.ydata)))
+        z, y, x = {"xy": (iz, v, h), "xz": (v, iy, h), "yz": (v, h, ix)}[plane]
+        nz, ny, nx = self._volume.shape
+        return (min(max(z, 0), nz - 1), min(max(y, 0), ny - 1), min(max(x, 0), nx - 1))
+
+    # ------------------------------------------------------------------ teaching by painting
+    def _normal_index(self, plane: str) -> int:
+        """The slice shown on ``plane``, along its normal."""
+        iz, iy, ix = self.slice_indices()
+        return {"xy": iz, "xz": iy, "yz": ix}[plane]
+
+    def _stroke_line(self, ax, points, label: int, radius: float, alpha: float = STROKE_ALPHA):
+        pts = np.asarray(points, dtype=float)
+        if len(pts) == 1:
+            pts = np.vstack([pts, pts])
+        width = max(1.0, 2.0 * radius * self._points_per_voxel(ax))
+        (line,) = ax.plot(
+            pts[:, 0],
+            pts[:, 1],
+            "-",
+            color=STROKE_COLOR.get(label, PREVIEW_COLOR),
+            lw=width,
+            alpha=alpha,
+            solid_capstyle="round",
+            solid_joinstyle="round",
+        )
+        return line
+
+    def _draw_strokes(self, iz: int, iy: int, ix: int) -> None:
+        """The teaching strokes of the slices on screen, each on the slice it was painted on."""
+        if self._paint is not None:  # a stroke being painted while the slices were drawn again: its preview went too
+            self._paint["artists"] = []
+            ax = self.axes[PLANE_OF_AXIS.index(self._paint["plane"])]
+            self._paint["artists"].append(
+                self._stroke_line(ax, self._paint["points"], self._paint["label"], self._paint["radius"], alpha=0.8)
+            )
+        strokes = self._state.finder.strokes
+        if not strokes or self._volume is None:
+            return
+        shown = {"xy": iz, "xz": iy, "yz": ix}
+        for stroke in strokes:
+            if shown.get(stroke.plane) != stroke.index:
+                continue
+            ax = self.axes[PLANE_OF_AXIS.index(stroke.plane)]
+            self._stroke_line(ax, stroke.points, stroke.label, stroke.radius).set_gid(STROKE_GID)
+
+    def stroke_artists(self, plane: str) -> int:
+        """How many teaching strokes are drawn on the pane of ``plane`` (tests)."""
+        ax = self.axes[PLANE_OF_AXIS.index(plane)]
+        return sum(1 for line in ax.lines if line.get_gid() == STROKE_GID)
+
+    def _paint_event(self, plane: str, event) -> bool:
+        """With a paint tool chosen, a left press on a slice starts a stroke or erases: the press is the
+        painting's, whatever the drawing tools say. True when the press was taken."""
+        from al_dvc.mask.painted import KEEP, LEAVE_OUT
+
+        finder = self._state.finder
+        if finder.tool is None:
+            return False
+        if event.button != LEFT:
+            return True
+        h, v = _voxel_point(event)
+        if finder.tool == "erase":
+            finder.erase_at(plane, self._normal_index(plane), h, v, finder.brush)
+            return True
+        self._cancel_gesture()
+        self._paint = {
+            "plane": plane,
+            "index": self._normal_index(plane),
+            "points": [(h, v)],
+            "label": LEAVE_OUT if finder.tool == "leave" else KEEP,
+            "radius": float(finder.brush),
+            "artists": [],
+        }
+        self._update_paint_preview()
+        return True
+
+    def _update_paint_preview(self) -> None:
+        g = self._paint
+        if g is None:
+            return
+        self._remove_artists(g)
+        ax = self.axes[PLANE_OF_AXIS.index(g["plane"])]
+        g["artists"].append(self._stroke_line(ax, g["points"], g["label"], g["radius"], alpha=0.8))
+        self.canvas.draw_idle()
+
+    def _move_paint(self, event) -> None:
+        g = self._paint
+        p = self._plane_point(g["plane"], event)
+        if p is None:
+            return
+        last = g["points"][-1]
+        if abs(p[0] - last[0]) + abs(p[1] - last[1]) >= PAINT_MIN_MOVE:
+            g["points"].append(p)
+            self._update_paint_preview()
+
+    def _finish_paint(self, event) -> None:
+        from al_dvc.mask.painted import Stroke
+
+        g = self._paint
+        self._paint = None
+        p = self._plane_point(g["plane"], event)
+        if p is not None and p != g["points"][-1]:
+            g["points"].append(p)
+        self._remove_artists(g)
+        try:
+            stroke = Stroke(g["plane"], g["index"], tuple(g["points"]), g["radius"], g["label"])
+        except ValueError as exc:
+            self._state.log(f"ignored stroke: {exc}", "warning")
+            self.canvas.draw_idle()
+            return
+        self._state.finder.add_stroke(stroke)  # emits strokes_changed -> redraw
+
+    def _cancel_paint(self) -> None:
+        if self._paint is not None:
+            self._remove_artists(self._paint)
+            self._paint = None
+            self.canvas.draw_idle()
+
+    def _pick_candidate(self, plane: str, event) -> bool:
+        """A left click on a candidate region toggles it between excluded and kept. While candidates are
+        shown the click is theirs: nothing is drawn, so a click meant for a region cannot leave a shape."""
+        finder = self._state.finder
+        if finder.visible() is None:
+            return False
+        if event.button == LEFT:
+            label = finder.label_at(*self._voxel_at(plane, event))
+            if label:
+                finder.set_excluded(label)
+        return True
 
     # ------------------------------------------------------------------ mouse gestures
     def _plane_at(self, event) -> str | None:
@@ -640,8 +989,21 @@ class SliceViewer(QWidget):
         if self._volume is None:
             return
         plane = self._plane_at(event)
+        if plane is not None and event.button == MIDDLE:  # the view, whatever tool is active
+            if getattr(event, "dblclick", False):
+                self.reset_view()
+            else:
+                self._start_pan(plane, event)
+            return
+        if plane is not None and self._paint_event(plane, event):
+            return
+        if plane is not None and self._pick_candidate(plane, event):
+            return
         s = self.mask_tools.settings()
         if s.tool == "none" or plane is None:
+            return
+        if self._state.auto_mask_running():  # its result replaces the mask: a shape drawn now would be lost
+            self._state.log(self.tr("The automatic mask is being computed: draw once it is done, or cancel it."), "warning")
             return
         try:
             self._state.ensure_mask_editor()
@@ -675,6 +1037,12 @@ class SliceViewer(QWidget):
         self._update_preview()
 
     def _on_motion(self, event) -> None:
+        if self._pan is not None:
+            self._move_pan(event)
+            return
+        if self._paint is not None:
+            self._move_paint(event)
+            return
         g = self._gesture
         if g is None:
             self._hover_lattice(event)
@@ -693,6 +1061,13 @@ class SliceViewer(QWidget):
         self._update_preview()
 
     def _on_release(self, event) -> None:
+        if event.button == MIDDLE:
+            self._pan = None
+            return
+        if self._paint is not None:
+            if event.button == LEFT:
+                self._finish_paint(event)
+            return
         g = self._gesture
         if g is None or g["shape"] == "polygon" or event.button != LEFT:
             return
@@ -719,7 +1094,11 @@ class SliceViewer(QWidget):
         g = self._gesture
         if g is None:
             return None
-        ax = self.axes[PLANE_OF_AXIS.index(g["plane"])]
+        return self._plane_point(g["plane"], event)
+
+    def _plane_point(self, plane: str, event) -> tuple[float, float] | None:
+        """Voxel coordinates of the pointer on ``plane``'s pane, clamped to its slice (see _gesture_point)."""
+        ax = self.axes[PLANE_OF_AXIS.index(plane)]
         if event.inaxes is ax and event.xdata is not None and event.ydata is not None:
             h, v = _voxel_point(event)
         else:
@@ -727,7 +1106,7 @@ class SliceViewer(QWidget):
                 return None
             x, y = ax.transData.inverted().transform((float(event.x), float(event.y)))
             h, v = round(float(x), POINT_DECIMALS), round(float(y), POINT_DECIMALS)
-        w, hgt = self._plane_extent(g["plane"])
+        w, hgt = self._plane_extent(plane)
         return (min(max(h, -0.5), w - 0.5), min(max(v, -0.5), hgt - 0.5))
 
     def _on_key(self, event) -> None:
@@ -777,6 +1156,7 @@ class SliceViewer(QWidget):
         if self._gesture is not None:
             self._remove_artists(self._gesture)
             self._gesture = None
+        self._cancel_paint()
 
     @staticmethod
     def _remove_artists(g: dict) -> None:
@@ -855,6 +1235,13 @@ class SliceViewer(QWidget):
         )
         self.equal_scale.setToolTip(
             self.tr("Draw the three planes with the same voxels-per-pixel scale (smaller slices get padding)")
+        )
+        self.fit_button.setText(self.tr("Fit"))
+        self.fit_button.setToolTip(
+            self.tr(
+                "Show the whole slices again. Scroll on a slice to zoom at the pointer, drag with the middle button "
+                "to move, double-click the middle button to fit."
+            )
         )
         for i, text in enumerate((self.tr("Row"), self.tr("Column"), self.tr("2 x 2"))):
             self.layout_combo.setItemText(i, text)

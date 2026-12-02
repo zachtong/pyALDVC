@@ -139,7 +139,8 @@ class RunPanel(QWidget):
 
                 # the provider reads a frame when the solver asks for it and keeps two normalised
                 # ones; nothing here holds the raw volumes, so a ten-frame sequence is bounded
-                return FileVolumeProvider([e.path for e in entries], voi, masks=masks_now), None
+                options = [dict(e.options) for e in entries]  # which channel / time point of its file each frame is
+                return FileVolumeProvider([e.path for e in entries], voi, masks=masks_now, load_kwargs=options), None
             volumes = [e.load() for e in entries]
             # a frame with no mask passes None: the solver recognises it and allocates nothing
             masks = masks_now if any(m is not None for m in masks_now) else None

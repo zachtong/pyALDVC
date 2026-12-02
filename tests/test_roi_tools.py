@@ -93,7 +93,11 @@ def test_toolbar_buttons_and_auto_mask(qapp):
     assert tools.settings().mode == "cut" and tools.mode.currentIndex() == 1
     tools.set_mode("replace")
     assert tools.mode_buttons["replace"].isChecked()
-    tools._btn["auto"].click()  # runs on a worker thread now: wait for it, then let its result land
+    tools._btn["auto"].click()  # opens the automatic-mask window
+    finder = tools._finder_dialog
+    assert finder is not None and finder.isVisible() and not window.state.auto_mask_running()
+    finder.method.setCurrentIndex(1)  # the sample against its background: the intensity threshold
+    finder._btn_threshold.click()  # runs on a worker thread: wait for it, then let its result land
     worker = window.state._auto_mask
     assert worker is not None and worker.wait(60_000)
     for _ in range(40):

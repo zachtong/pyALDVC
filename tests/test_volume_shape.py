@@ -13,8 +13,6 @@ from al_dvc.io import volume_io
 from al_dvc.io.volume_io import (
     FileVolumeProvider,
     VolumeShapeError,
-    _squeeze_to_3d,
-    _squeezed_shape,
     load_volume,
     read_volume_shape,
     save_volume,
@@ -188,16 +186,43 @@ def test_a_dicom_folder_is_left_to_the_load(tmp_path):
         (1, 4, 5, 6),
         (3, 4, 5, 6),
         (2, 4, 5, 6),
+        (4, 2, 5, 6),
+        (12, 30, 5, 6),
         (7,),
         (2, 2, 4, 5, 6),
+        (2, 4, 2, 5, 6),
+        (2, 2, 2, 2, 5, 6),
     ],
 )
-def test_the_shape_rule_mirrors_the_array_rule(shape):
+@pytest.mark.parametrize("matlab_order", [False, True])
+def test_the_shape_rule_mirrors_the_array_rule(shape, matlab_order, tmp_path):
+    """The header and the read name the axes with one rule: whatever shape (channels, time points, MATLAB
+    order) the header reports is the one the read returns, and the header gives None exactly where the read refuses."""
+    p = tmp_path / "a.npy"
+    np.save(p, np.zeros(shape, np.uint8))
+    kw = {"matlab_order": matlab_order}
     try:
-        expected = _squeeze_to_3d(np.zeros(shape, np.uint8), "x").shape
+        expected = load_volume(p, **kw).shape
     except ValueError:
         expected = None
-    assert _squeezed_shape(shape) == expected
+    assert read_volume_shape(p, **kw) == expected
+    assert (expected is None) == (len(shape) not in (2, 3, 4, 5))
+
+
+def test_the_header_gives_the_shape_of_a_selection(tmp_path):
+    """Channels and time points do not change a size; a scene and named axes do, and the header follows them."""
+    stack = _vol((3, 6, 2, 7, 8))
+    hyper = tmp_path / "hyper.tif"
+    tifffile.imwrite(str(hyper), stack, imagej=True, metadata={"axes": "TZCYX"})
+    for kw in ({}, {"channel": 1, "time": 2}, {"matlab_order": True}, {"axes": "ZTCYX"}):
+        got = load_volume(hyper, **kw)
+        assert read_volume_shape(hyper, **kw) == got.shape, kw
+    assert load_volume(hyper).shape == (6, 7, 8) and load_volume(hyper, axes="ZTCYX").shape == (3, 7, 8)
+    assert np.array_equal(load_volume(hyper, channel=1, time=2), stack[2, :, 1])
+    np.save(tmp_path / "x4.npy", np.transpose(stack[0], (3, 2, 0, 1)))  # (x, y, z, c), as MATLAB would store it
+    kw = {"matlab_order": True, "channel": 1}
+    assert read_volume_shape(tmp_path / "x4.npy", **kw) == load_volume(tmp_path / "x4.npy", **kw).shape == (6, 7, 8)
+    assert np.array_equal(load_volume(tmp_path / "x4.npy", **kw), stack[0, :, 1])
 
 
 def test_shape_text_reads_x_y_z():

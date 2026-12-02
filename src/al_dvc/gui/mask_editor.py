@@ -14,6 +14,7 @@ No Qt here: the editor is used by the viewer, by tests and by scripts.
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -23,8 +24,11 @@ from numpy.typing import NDArray
 from al_dvc.texture.boxes import Box, box_of_mask
 
 PLANES = ("xy", "xz", "yz")
-SHAPES = ("rectangle", "ellipse", "polygon", "brush", "threshold", "invert", "fill", "empty")
+SHAPES = ("rectangle", "ellipse", "polygon", "brush", "threshold", "texture", "invert", "fill", "empty")
 MODES = ("add", "cut", "replace")
+COMPUTED_SHAPES = ("threshold", "texture")  # a whole-volume region, computed from the intensities
+TEXTURE_MODES = ("cut", "replace")  # the regions leave the mask, or the mask becomes everything but them
+MAX_CACHED_REGIONS = 3  # computed regions kept for replays: a boolean volume each
 # in-plane (horizontal, vertical) axes and the normal of each plane, as (nz, ny, nx) array axes
 PLANE_AXES = {"xy": ("x", "y", "z"), "xz": ("x", "z", "y"), "yz": ("y", "z", "x")}
 AXIS_INDEX = {"z": 0, "y": 1, "x": 2}
@@ -49,6 +53,9 @@ class MaskOp:
         radius: brush radius in voxels.
         level: intensity threshold of a ``threshold`` op (``None`` = Otsu on the volume).
         keep_largest / fill_holes: clean-up of a ``threshold`` op.
+        texture: what a ``texture`` op excludes, as canonical JSON (see :func:`texture_op`): the
+            parameters of the search for regions without texture, the voxel size it ran with, and one
+            seed voxel per region the user chose. A string, so the operation stays hashable.
     """
 
     shape: str
@@ -60,6 +67,7 @@ class MaskOp:
     level: float | None = None
     keep_largest: bool = True
     fill_holes: bool = True
+    texture: str | None = None
 
     def __post_init__(self) -> None:
         if self.shape not in SHAPES:
@@ -76,6 +84,12 @@ class MaskOp:
             raise ValueError("brush needs at least one point and a positive radius")
         if self.depth is not None and (len(self.depth) != 2 or self.depth[0] > self.depth[1]):
             raise ValueError(f"depth must be (first, last) with first <= last, got {self.depth}")
+        if self.shape == "texture":
+            if self.mode not in TEXTURE_MODES:
+                raise ValueError(f"a texture operation is {TEXTURE_MODES}, got mode {self.mode!r}")
+            object.__setattr__(self, "texture", _canonical_texture(self.texture))
+        elif self.texture is not None:
+            raise ValueError(f"only a texture operation carries a texture specification, not {self.shape!r}")
         object.__setattr__(self, "points", tuple((float(h), float(v)) for h, v in self.points))
         if self.depth is not None:
             object.__setattr__(self, "depth", (int(self.depth[0]), int(self.depth[1])))
@@ -86,6 +100,10 @@ class MaskOp:
         if self.shape != "threshold":
             for key in ("level", "keep_largest", "fill_holes"):
                 d.pop(key, None)
+        if self.shape == "texture":
+            d["texture"] = json.loads(self.texture)  # readable in a session file
+        else:
+            d.pop("texture", None)
         d["depth"] = None if self.depth is None else list(self.depth)
         return d
 
@@ -101,7 +119,104 @@ class MaskOp:
             level=None if d.get("level") is None else float(d["level"]),
             keep_largest=bool(d.get("keep_largest", True)),
             fill_holes=bool(d.get("fill_holes", True)),
+            texture=d.get("texture"),
         )
+
+
+# ----------------------------------------------------------------------------- regions without texture
+def _canonical_texture(spec) -> str:
+    """The texture specification as canonical JSON: equal specifications give equal (hashable) operations."""
+    if isinstance(spec, str):
+        try:
+            spec = json.loads(spec)
+        except ValueError as exc:
+            raise ValueError(f"the texture specification is not valid JSON: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise ValueError("a texture operation needs its specification (parameters, voxel size, seeds)")
+    try:
+        params = dict(spec.get("params") or {})
+        voxel_size = [float(v) for v in spec.get("voxel_size", (1.0, 1.0, 1.0))]
+        seeds = sorted([int(z), int(y), int(x)] for z, y, x in spec.get("seeds", ()))
+        out = {"params": params, "voxel_size": voxel_size, "seeds": seeds}
+        if spec.get("strokes"):  # a painted mask: the strokes, in the order they were painted, and its settings
+            from al_dvc.mask.painted import PaintParams, Stroke
+
+            out["strokes"] = [Stroke.from_dict(d).to_dict() for d in spec["strokes"]]
+            out["paint"] = PaintParams.from_dict(spec.get("paint")).as_dict()
+    except (TypeError, ValueError, KeyError) as exc:
+        raise ValueError(f"the texture specification is malformed: {exc}") from exc
+    if len(voxel_size) != 3 or not all(v > 0.0 for v in voxel_size):
+        raise ValueError(f"the voxel size of a texture operation must be three positive numbers, got {voxel_size}")
+    return json.dumps(out, sort_keys=True)
+
+
+def texture_op(params: dict, voxel_size, seeds, mode: str = "cut", strokes=None, paint=None) -> MaskOp:
+    """The operation that excludes regions without texture, found by the search or learnt from strokes.
+
+    Args:
+        params: ``TextureMaskParams.as_dict()`` of the search, with its automatic values filled in.
+        voxel_size: ``(x, y, z)`` the search ran with (its scale is physical).
+        seeds: one ``(z, y, x)`` voxel inside each region to exclude. Seeds rather than label numbers:
+            a replay that numbers the regions differently still finds the ones the user pointed at.
+        mode: ``cut`` removes the regions from the mask, ``replace`` makes the mask everything but them.
+        strokes: the :class:`al_dvc.mask.painted.Stroke` the regions were learnt from (a painted mask);
+            ``None`` for the texture search.
+        paint: the :class:`al_dvc.mask.painted.PaintParams` of a painted mask.
+    """
+    spec = {"params": params, "voxel_size": list(voxel_size), "seeds": list(seeds)}
+    if strokes:
+        from al_dvc.mask.painted import PaintParams
+
+        spec["strokes"] = [s.to_dict() for s in strokes]
+        spec["paint"] = (paint if paint is not None else PaintParams()).as_dict()
+    return MaskOp("texture", mode=mode, texture=json.dumps(spec))
+
+
+def texture_spec(op: MaskOp) -> dict:
+    """``{"params", "voxel_size", "seeds"}`` of a texture operation, with ``"strokes"`` and ``"paint"`` for a
+    painted one."""
+    if op.shape != "texture" or op.texture is None:
+        raise ValueError(f"not a texture operation: {op.shape!r}")
+    return json.loads(op.texture)
+
+
+def texture_region(volume, op: MaskOp, progress=None, stop=None) -> NDArray[np.bool_]:
+    """Boolean volume of the voxels a texture operation excludes: the search run again on ``volume``, and
+    the regions under the operation's seeds. ``stop()`` cancels between the stages of the search."""
+    from al_dvc.mask import TextureMaskParams, regions_at, texture_candidates
+
+    spec = texture_spec(op)
+    params = TextureMaskParams.from_dict(spec["params"])
+    if spec.get("strokes"):
+        from al_dvc.mask.painted import PaintParams, Stroke, painted_candidates
+
+        result, _model = painted_candidates(
+            volume,
+            tuple(spec["voxel_size"]),
+            params,
+            strokes=[Stroke.from_dict(d) for d in spec["strokes"]],
+            paint=PaintParams.from_dict(spec.get("paint")),
+            progress=progress,
+            cancelled=stop,
+        )
+    else:
+        result = texture_candidates(volume, tuple(spec["voxel_size"]), params, progress=progress, cancelled=stop)
+    chosen = regions_at(result.labels, [tuple(seed) for seed in spec["seeds"]])
+    return labels_in(result.labels, chosen)
+
+
+def labels_in(labels: NDArray, chosen) -> NDArray[np.bool_]:
+    """Boolean volume of the voxels whose label is among ``chosen``.
+
+    A look-up table indexed by the label: one pass and no sorting, several times faster on a large
+    volume than ``np.isin``, which matters because this runs when the user presses Apply.
+    """
+    chosen = [int(c) for c in chosen]
+    if not chosen:
+        return np.zeros(labels.shape, dtype=bool)
+    table = np.zeros(max(int(labels.max()), max(chosen)) + 1, dtype=bool)
+    table[chosen] = True
+    return table[labels]
 
 
 # ----------------------------------------------------------------------------- intensity threshold
@@ -328,10 +443,11 @@ class MaskEditor:
     _redo: list[MaskOp] = field(default_factory=list, init=False, repr=False)
     _full_base: bool = field(default=False, init=False, repr=False)
     _shared: bool = field(default=False, init=False, repr=False)  # a snapshot is out; copy before editing
-    # The region of the threshold operation in the history, kept so that a replay (an undo of a later
-    # operation) reuses it instead of recomputing the threshold on the UI thread. One boolean volume
-    # at most, dropped when the operation leaves the history.
+    # The regions of the computed operations (threshold, texture) in the history, kept so that a replay
+    # (an undo of a later operation) reuses them instead of recomputing on the UI thread. A boolean
+    # volume each, the most recent MAX_CACHED_REGIONS, dropped when their operation leaves the history.
     _threshold_cache: dict = field(default_factory=dict, init=False, repr=False)
+    _replaying: bool = field(default=False, init=False, repr=False)
     _count: int | None = field(default=None, init=False, repr=False)
     _box: Box | None = field(default=None, init=False, repr=False)
     _box_valid: bool = field(default=False, init=False, repr=False)
@@ -426,8 +542,19 @@ class MaskEditor:
             region = self._threshold_cache.get(op)
             if region is None:
                 region = threshold_region(self.volume, op.level, op.keep_largest, op.fill_holes)
-                self._threshold_cache = {op: region}
+                self._remember(op, region)
             self._combine(region, op.mode)
+        elif op.shape == "texture":
+            region = self._threshold_cache.get(op)
+            if region is None:
+                if self.volume is None:
+                    raise ValueError("a texture operation needs the volume intensities (MaskEditor.volume)")
+                region = texture_region(self.volume, op)
+                self._remember(op, region)
+            if op.mode == "replace":  # the mask is everything but the regions
+                np.logical_not(region, out=self.mask)
+            else:
+                self.mask &= ~region
         else:
             self._apply_geometry(op)
         self.ops.append(op)
@@ -437,27 +564,38 @@ class MaskEditor:
         return self.mask
 
     def apply_computed(self, op: MaskOp, region: NDArray[np.bool_]) -> NDArray[np.bool_]:
-        """Apply a ``threshold`` operation whose region was computed elsewhere, typically off the UI thread.
+        """Apply a ``threshold`` or ``texture`` operation whose region was computed elsewhere, typically off
+        the UI thread (for a texture operation: the voxels it excludes).
 
         The operation enters the history like any other and the region is kept for its replays, so an
-        undo of a later operation does not compute the threshold again on the UI thread.
+        undo of a later operation does not compute it again on the UI thread.
         """
-        if op.shape != "threshold":
-            raise ValueError(f"apply_computed takes a threshold operation, got {op.shape!r}")
+        if op.shape not in COMPUTED_SHAPES:
+            raise ValueError(f"apply_computed takes a threshold or texture operation, got {op.shape!r}")
         region = np.asarray(region, dtype=bool)
         if region.shape != tuple(self.shape):
             raise ValueError(f"region shape {region.shape} does not match the mask {tuple(self.shape)}")
-        self._threshold_cache = {op: region}
+        self._remember(op, region)
         return self.apply(op)
+
+    def _remember(self, op: MaskOp, region: NDArray[np.bool_]) -> None:
+        """Keep a computed region for the replays of its operation; the oldest go beyond MAX_CACHED_REGIONS."""
+        cache = {k: v for k, v in self._threshold_cache.items() if k != op}
+        cache[op] = region
+        while len(cache) > MAX_CACHED_REGIONS:
+            cache.pop(next(iter(cache)))
+        self._threshold_cache = cache
 
     def _prune_threshold_cache(self) -> None:
         """Drop cached regions whose operation is no longer in the history (undo stack or redo stack)."""
+        if self._replaying:  # the history is being rebuilt: the operations still to come are not in it yet
+            return
         if self._threshold_cache:
             live = self.ops + self._redo
             self._threshold_cache = {op: r for op, r in self._threshold_cache.items() if op in live}
 
     def _combine(self, region: NDArray[np.bool_], mode: str) -> None:
-        """Combine a region that really is a whole volume (only ``threshold`` produces one)."""
+        """Combine a region that really is a whole volume (a ``threshold`` operation's material)."""
         if mode == "replace":
             self.mask[...] = region
         elif mode == "add":
@@ -520,9 +658,14 @@ class MaskEditor:
         self.mask = self._base_copy()  # a fresh array: whatever a snapshot holds stays as it was
         self._shared = False
         self._invalidate()
-        for op in ops:
-            self.apply(op)
+        self._replaying = True
+        try:
+            for op in ops:
+                self.apply(op)
+        finally:
+            self._replaying = False
         self._redo = redo
+        self._prune_threshold_cache()
 
     def reset(self, base: NDArray[np.bool_] | str | None = None) -> None:
         """Drop every operation and start again from ``base`` (None: all False, :data:`FULL_BASE`: all True).

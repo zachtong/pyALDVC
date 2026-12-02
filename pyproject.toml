@@ -74,8 +74,23 @@ al-dvc = "al_dvc.cli:main"
 al-dvc-gui = "al_dvc.gui.app:main"
 
 [project.optional-dependencies]
-# Two flavours only: "pip install al-dvc" is the complete CPU application (GUI and
-# 3-D view included); "pip install al-dvc[gpu]" adds the CUDA backend for NVIDIA GPUs.
+# "pip install al-dvc" is the complete CPU application (GUI and 3-D view included);
+# "pip install al-dvc[gpu]" adds the CUDA backend for NVIDIA GPUs;
+# "pip install al-dvc[microscopy]" adds the readers of microscope vendor files.
+#
+# Microscope formats (al_dvc/io/vendor_readers.py; every package is BSD). Imaris .ims needs none
+# of them (h5py reads it). Each lower bound was run against real files (2026-12) together with the
+# current release: liffile and oiffile 2025.5.10 are the last for Python 3.10, czifile 2026.3.12 is
+# the first of its 2026 rewrite and oirfile 2026.3.8 the first at all. Both of those need Python
+# 3.12; on an older Python the application says so when such a file is opened.
+microscopy = [
+    "nd2>=0.10",                                    # Nikon .nd2
+    "liffile>=2025.5.10",                           # Leica .lif (reads one volume at a time from 2026.2.15)
+    "oiffile>=2025.5.10",                           # Olympus .oib / .oif
+    "czifile>=2026.3.12; python_version >= '3.12'", # Zeiss .czi
+    "oirfile>=2026.3.8; python_version >= '3.12'",  # Olympus .oir (voxel size from a later release)
+    "hdf5plugin",                                   # Imaris files compressed with LZ4 (run with 7.1)
+]
 gpu = [
     "numba-cuda[cu12]>=0.10",
     # numba-cuda 0.30.4 (the latest release on 2026-09-22) registers an overload for np.row_stack
