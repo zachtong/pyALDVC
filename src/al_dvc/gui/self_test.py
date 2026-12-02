@@ -119,14 +119,19 @@ def check_view3d() -> str:
     import pyvista as pv
     from vtkmodules.vtkCommonCore import vtkVersion  # the 'vtk' facade package is not bundled
 
+    n = len(view3d_scene.pyvista_lazy_modules())
+    head = f"pyvista {pv.__version__}, VTK {vtkVersion.GetVTKVersion()}, {n} VTK modules present"
+    if not view3d_scene.opengl_available():
+        # a machine without OpenGL 3.2 (a build server without a GPU, some remote desktops) cannot render off
+        # screen; the modules are what a bundle can get wrong, and they are all there
+        return f"{head}, render not tried (no OpenGL 3.2 here)"
     pl = pv.Plotter(off_screen=True, window_size=(96, 72))
     pl.add_mesh(pv.Cube(), color="orange")
     img = pl.screenshot(None, return_img=True)
     pl.close()
     if img is None or img.std() < 1.0:
         raise CheckFailed("off-screen render produced a blank image")
-    n = len(view3d_scene.pyvista_lazy_modules())
-    return f"pyvista {pv.__version__}, VTK {vtkVersion.GetVTKVersion()}, {n} VTK modules present, off-screen render ok"
+    return f"{head}, off-screen render ok"
 
 
 def check_cuda() -> str:

@@ -53,3 +53,30 @@ def test_pyvista_that_cannot_be_imported_fails_the_self_test(monkeypatch):
 def test_the_self_test_renders_when_everything_is_there():
     text = self_test.check_view3d()
     assert "off-screen render ok" in text and "VTK modules" in text
+
+
+def test_without_opengl_the_render_is_skipped_not_failed(monkeypatch):
+    """A build server without a GPU (the GitHub Windows runners) cannot render; the modules are what a bundle
+    can get wrong, and the self-test still checks them all."""
+    monkeypatch.setattr(view3d_scene, "opengl_available", lambda: False)
+    text = self_test.check_view3d()
+    assert "render not tried" in text and "VTK modules present" in text
+
+
+def test_the_spec_probe_needs_no_render_and_collects_the_lazy_modules():
+    """The probe that lists the modules for the bundle imports them; the render is a separate, optional probe.
+    Run here exactly as the spec runs it."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    spec = (Path(__file__).resolve().parents[1] / "packaging" / "pyaldvc.spec").read_text(encoding="utf-8")
+    start, end = spec.index("_PROBE_LIST = ("), spec.index("def _vtk_modules_in_use")
+    namespace: dict = {}
+    exec(spec[start:end], namespace)
+    assert "screenshot" not in namespace["_PROBE_IMPORTS"] and "Plotter" not in namespace["_PROBE_IMPORTS"]
+    out = subprocess.run([sys.executable, "-c", namespace["_PROBE_IMPORTS"]], capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    modules = json.loads(out.stdout.strip().splitlines()[-1])
+    assert set(view3d_scene.pyvista_lazy_modules()) <= set(modules)

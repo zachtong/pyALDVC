@@ -4,6 +4,17 @@ All notable changes to pyALDVC are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **The Windows bundle of 1.3.0 was not released: its 3-D view still lacked the VTK modules.** The list of the
+  modules to bundle came from a probe that rendered a scene before it imported pyvista's lazy modules; the
+  GitHub Windows runners cannot render (no OpenGL 3.2), the probe failed, the build went on without the
+  modules and printed why where the build log hid it. 1.3.0's stricter self-test caught it and the bundle
+  was not attached. The imports are now a probe of their own that must succeed (the build stops otherwise),
+  the render probe is optional, the build log shows the spec's notes, and the self-test checks the modules
+  without rendering on a machine without OpenGL 3.2.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added

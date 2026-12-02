@@ -29,7 +29,8 @@ WORK = ROOT / "build-exe"
 BUNDLE = DIST / "pyALDVC"
 
 INTERESTING = re.compile(
-    r"^\d+ WARNING: (Hidden import .* not found|Library not found|Cannot find |lib not found)|^\d+ ERROR:",
+    r"^\d+ WARNING: (Hidden import .* not found|Library not found|Cannot find |lib not found)|^\d+ ERROR:"
+    r"|^pyaldvc\.spec:",  # what the spec itself reports (the 3-D view's modules): hidden here, a failure went unseen
 )
 
 
@@ -111,7 +112,7 @@ def _build(clean: bool) -> None:
     (WORK / "build.log").write_text(log, encoding="utf-8")
     flagged = [line for line in log.splitlines() if INTERESTING.match(line)]
     if flagged:
-        print("--- missing imports / libraries reported by PyInstaller ---")
+        print("--- notes of the spec, missing imports / libraries reported by PyInstaller ---")
         for line in flagged:
             print(" ", line)
         print()

@@ -106,60 +106,80 @@ hiddenimports = [
 
 
 
+_PROBE_LIST = (
+    "print(json.dumps(sorted(m for m in sys.modules "
+    "if m.startswith(('vtkmodules', 'pyvista', 'pyvistaqt', 'scooby', 'pooch')))))"
+)
+# 1. imports only: pyvista, pyvistaqt and every module of pyvista's lazy-import tables (the same tables as
+#    al_dvc.gui.view3d_scene._PYVISTA_TABLES). No OpenGL context is needed, so it works on a build machine
+#    without a GPU; it must succeed.
+_PROBE_IMPORTS = (
+    "import sys, json, importlib; import pyvista; import pyvistaqt; import pyvista._vtk as L; lazy = set(); "
+    "[lazy.update(getattr(L, t, {}) or {}) for t in ('_CORE_MODULES', '_PLOTTING_MODULES', '_OPENGL_MODULES')]; "
+    "lazy.update((getattr(L, '_VTK_CLASS_TO_MODULE', {}) or {}).values()); "
+    "[importlib.import_module('vtkmodules.' + n) for n in sorted(lazy) if str(n).startswith('vtk')]; " + _PROBE_LIST
+)
+# 2. one scene rendered off screen, for the modules only a render loads. It needs OpenGL 3.2, which the
+#    GitHub Windows runners do not have (no GPU): it may fail, or even crash, without failing the build.
+_PROBE_RENDER = (
+    "import sys, json; import numpy as np; import pyvista as pv; import pyvistaqt; "
+    "pv.OFF_SCREEN = True; pl = pv.Plotter(off_screen=True, window_size=(64, 48)); "
+    "g = pv.ImageData(dimensions=(3, 3, 3)); g.point_data['f'] = np.arange(27.0); "
+    "pl.add_mesh(g.slice_orthogonal(), scalars='f'); pl.add_mesh(g.outline()); pl.add_mesh(g.contour([13.0])); "
+    "pl.add_mesh(g); "
+    "c = pv.PolyData(np.zeros((2, 3))); c['vec'] = np.ones((2, 3)); c['mag'] = np.ones(2); "
+    "pl.add_mesh(c.glyph(orient='vec', scale='mag', factor=1.0)); pl.add_scalar_bar(title='f'); pl.add_axes(); "
+    "pl.view_isometric(); pl.screenshot(None, return_img=True); pl.close(); " + _PROBE_LIST
+)
+
+
 def _vtk_modules_in_use():
-    """VTK / pyvista modules loaded by importing pyvista, pyvistaqt, rendering one scene, and importing every
-    module of pyvista's lazy-import tables.
+    """VTK / pyvista modules the 3-D view may load: every module of pyvista's lazy-import tables, and those
+    one rendered scene loads.
 
-    pyvista imports most ``vtkmodules.*`` lazily, so a static analysis collects
-    only a handful and the frozen import fails; collecting every VTK module
-    would add hundreds of MB. Importing the real thing in the build
-    environment gives the exact list for the installed versions.
+    pyvista imports most ``vtkmodules.*`` lazily, on the first use of one of
+    their classes, so a static analysis collects only a handful and the frozen
+    import fails; collecting every VTK module would add hundreds of MB.
+    Importing the real thing in the build environment gives the exact list for
+    the installed versions.
 
-    The scene alone is not enough: pyvista >= 0.45 imports a VTK module on the
-    first use of one of its classes, and a class the scene does not use is
-    missed. The bundle of 1.2.1 lacked 33 such modules (vtkImagingSources
-    among them) and its 3-D tab could not start. pyvista lists them in
-    ``pyvista._vtk`` (the tables below, the same as
-    ``al_dvc.gui.view3d_scene._PYVISTA_TABLES``); importing them all in the
-    probe puts them, and what they import, in the list. The bundle's self-test
-    imports them again (``al_dvc.gui.view3d_scene.missing_vtk_modules``).
+    Until 1.3.0 the list came from a rendered scene alone, and the import of the
+    lazy modules came after it: the GitHub Windows runners cannot render (no
+    OpenGL 3.2), the probe failed, the failure was printed where the build log
+    hid it, and the bundles of 1.2.1 and of the first 1.3.0 build lacked 33
+    modules (vtkImagingSources among them) -- their 3-D tab could not start. The
+    imports are now a probe of their own that must succeed, and the render one is
+    optional. The bundle's self-test checks the list again
+    (``al_dvc.gui.view3d_scene.missing_vtk_modules``).
     """
+    import json
     import subprocess
     import sys
 
-    probe = (
-        "import sys, json; import pyvista as pv; import pyvistaqt; "
-        "pv.OFF_SCREEN = True; pl = pv.Plotter(off_screen=True, window_size=(64, 48)); "
-        "g = pv.ImageData(dimensions=(3, 3, 3)); import numpy as np; g.point_data['f'] = np.arange(27.0); "
-        "pl.add_mesh(g.slice_orthogonal(), scalars='f'); pl.add_mesh(g.outline()); pl.add_mesh(g.contour([13.0])); "
-        "pl.add_mesh(g.warp_by_vector() if 'v' in g.point_data else g); "
-        "c = pv.PolyData(np.zeros((2, 3))); c['vec'] = np.ones((2, 3)); c['mag'] = np.ones(2); "
-        "pl.add_mesh(c.glyph(orient='vec', scale='mag', factor=1.0)); pl.add_scalar_bar(title='f'); pl.add_axes(); "
-        "pl.view_isometric(); pl.screenshot(None, return_img=True); pl.close(); "
-        "import importlib, pyvista._vtk as L; lazy = set(); "
-        "[lazy.update(getattr(L, t, {}) or {}) for t in ('_CORE_MODULES', '_PLOTTING_MODULES', '_OPENGL_MODULES')]; "
-        "lazy.update((getattr(L, '_VTK_CLASS_TO_MODULE', {}) or {}).values()); "
-        "[importlib.import_module('vtkmodules.' + n) for n in sorted(lazy) if str(n).startswith('vtk')]; "
-        "print(json.dumps(sorted(m for m in sys.modules if m.startswith(('vtkmodules', 'pyvista', 'pyvistaqt', 'scooby', 'pooch')))))"
-    )
-    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=600)
-    import json
+    def run(code):
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+        if out.returncode != 0 or not out.stdout.strip():
+            raise RuntimeError(f"exit code {out.returncode}: {(out.stderr or '').strip()[-800:]}")
+        return json.loads(out.stdout.strip().splitlines()[-1])
 
-    modules = json.loads(out.stdout.strip().splitlines()[-1])
-    assert any(m.startswith("vtkmodules.vtkRendering") for m in modules), "probe did not load VTK rendering modules"
+    modules = set(run(_PROBE_IMPORTS))
     assert "vtkmodules.vtkImagingSources" in modules, "probe did not load pyvista's lazily imported VTK modules"
-    return modules
+    try:
+        rendered = set(run(_PROBE_RENDER))
+        print(f"pyaldvc.spec: 3-D view render probe -> {len(rendered - modules)} more module(s)")
+        modules |= rendered
+    except Exception as exc:  # no OpenGL on the build machine: the imports above are what matters
+        print(f"pyaldvc.spec: 3-D view render probe failed, imports only ({str(exc).splitlines()[0][:200]})")
+    return sorted(modules)
 
 
-try:
-    _view3d_modules = _vtk_modules_in_use()
-    hiddenimports += _view3d_modules
-    hiddenimports += [m for m in collect_submodules("pyvistaqt")]
-    datas += collect_data_files("pyvista", excludes=["**/*.py", "**/examples/**"])
-    datas += collect_data_files("pyvistaqt", excludes=["**/*.py"])
-    print(f"pyaldvc.spec: 3-D view -> {len(_view3d_modules)} pyvista/VTK modules collected")
-except Exception as _exc:  # no pyvista in the build environment: the tab shows the install hint
-    print(f"pyaldvc.spec: 3-D view not bundled ({_exc})")
+# pyvista and pyvistaqt are required dependencies: a bundle without a working 3-D view must not be built
+_view3d_modules = _vtk_modules_in_use()
+hiddenimports += _view3d_modules
+hiddenimports += [m for m in collect_submodules("pyvistaqt")]
+datas += collect_data_files("pyvista", excludes=["**/*.py", "**/examples/**"])
+datas += collect_data_files("pyvistaqt", excludes=["**/*.py"])
+print(f"pyaldvc.spec: 3-D view -> {len(_view3d_modules)} pyvista/VTK modules collected")
 
 binaries = []
 # The OpenMP runtime behind numba's 'omp' threading layer (app-local deployment is
