@@ -529,6 +529,7 @@ def painted_candidates(
             scale=params.scale,
             feature_size=params.feature_size,
             normalise_slices=params.normalise_slices,
+            fine=params.multiscale,  # the regions below the scale are added as in the texture search
             progress=(lambda f, s: _report(progress, 0.6 * f, s)) if progress is not None else None,
             cancelled=cancelled,
         )
@@ -544,11 +545,42 @@ def painted_candidates(
     level = painted_level(field, features, model, paint)
     level = taught_level(field, level, params.sensitivity, painted_cells(strokes, field, 1))
     _check(cancelled)
-    taught = replace(field, level=level, notes=field.notes + ("painted",))
+    taught = replace(field, level=level, notes=field.notes + ("painted",), cache={})
     result = segment_field(
         taught,
         params,
         progress=(lambda f, s: _report(progress, 0.8 + 0.2 * f, s)) if progress is not None else None,
         cancelled=cancelled,
     )
-    return result, model
+    return strokes_decide(result, strokes), model
+
+
+def strokes_decide(result: TextureMaskResult, strokes: Iterable[Stroke]) -> TextureMaskResult:
+    """A region a stroke runs through is left out or kept as the stroke says (both kinds over it: unchanged).
+
+    The classifier already follows the strokes on the regions it decides; this settles the regions it does
+    not, the ones found below the scale (``al_dvc.mask.multiscale``), by the same rule the user sees.
+    """
+    labels = result.labels
+    sizes = {"z": labels.shape[0], "y": labels.shape[1], "x": labels.shape[2]}
+    said: dict[int, set[int]] = {}
+    for stroke in strokes:
+        h_axis, v_axis, n_axis = PLANE_AXES[stroke.plane]
+        if stroke.index >= sizes[n_axis]:
+            continue
+        for h, v in stroke.points:
+            at = {n_axis: stroke.index, h_axis: int(round(h)), v_axis: int(round(v))}
+            if not all(0 <= at[a] < sizes[a] for a in ("z", "y", "x")):
+                continue
+            k = int(labels[at["z"], at["y"], at["x"]])
+            if k > 0:
+                said.setdefault(k, set()).add(stroke.label)
+    if not said:
+        return result
+    regions = []
+    for r in result.regions:
+        kinds = said.get(r.label, set())
+        if len(kinds) == 1:
+            r = replace(r, suggested=LEAVE_OUT in kinds)
+        regions.append(r)
+    return replace(result, regions=tuple(regions))

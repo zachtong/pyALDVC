@@ -157,7 +157,6 @@ class VolumePanel(QWidget):
         self._btn_folder = QPushButton()
         self._natural_sort = QCheckBox()
         self._natural_sort.setChecked(bool(gui_settings().value(NATURAL_SORT_KEY, True, type=bool)))
-        self._btn_mask = QPushButton()
         self._btn_remove = QPushButton()
         self._btn_up = QPushButton()
         self._btn_down = QPushButton()
@@ -189,7 +188,6 @@ class VolumePanel(QWidget):
         row_sort.addStretch(1)
         layout.addLayout(row_sort)
         row2 = QHBoxLayout()
-        row2.addWidget(self._btn_mask)
         row2.addWidget(self._btn_remove)
         row2.addWidget(self._btn_up)
         row2.addWidget(self._btn_down)
@@ -200,7 +198,6 @@ class VolumePanel(QWidget):
         self._btn_add.clicked.connect(self._on_add_files)
         self._natural_sort.toggled.connect(self._on_natural_sort)
         self._btn_folder.clicked.connect(self._on_add_folder)
-        self._btn_mask.clicked.connect(self._on_set_mask)
         self._btn_remove.clicked.connect(self._on_remove)
         self._btn_up.clicked.connect(lambda: self._move(-1))
         self._btn_down.clicked.connect(lambda: self._move(+1))
@@ -580,7 +577,7 @@ class VolumePanel(QWidget):
         has = bool(self._state.volumes)
         self._placeholder.setVisible(not has)
         self._update_roi_hint()
-        for b in (self._btn_mask, self._btn_remove, self._btn_up, self._btn_down):
+        for b in (self._btn_remove, self._btn_up, self._btn_down):
             b.setEnabled(has)
 
     def _thumbnail_label(self, entry) -> QLabel:
@@ -671,7 +668,6 @@ class VolumePanel(QWidget):
                 "unticked, names compare character by character (000, 001, ...)"
             )
         )
-        self._btn_mask.setText(self.tr("Set mask..."))
         self._btn_remove.setText(self.tr("Remove"))
         self._btn_up.setText("\u25b2")  # up-pointing triangle
         self._btn_down.setText("\u25bc")

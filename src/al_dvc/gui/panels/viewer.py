@@ -58,6 +58,8 @@ PAINT_MIN_MOVE = 1.0  # voxels between the recorded points of a teaching stroke
 STROKE_COLOR = {1: "#ff3fd0", 2: "#3fdc5a"}  # leave out: magenta, keep: green (al_dvc.mask.painted classes)
 STROKE_ALPHA = 0.55
 STROKE_GID = "pyaldvc-paint-stroke"
+BRUSH_CURSOR_MIN_PX = 4.0  # the brush cursor is at least this many pixels across in radius ...
+BRUSH_CURSOR_MAX_PX = 120.0  # ... and at most this many
 LEFT, MIDDLE, RIGHT = 1, 2, 3
 ZOOM_STEP = 1.25  # one notch of the wheel
 MIN_VIEW_VOXELS = 8.0  # the closest view shows this many voxels along an axis
@@ -88,9 +90,12 @@ def _voxel_point(event) -> tuple[float, float]:
 class SliceViewer(QWidget):
     """XY, XZ and YZ slices through the current frame, with sliders for the three positions."""
 
-    def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
+    def __init__(self, state: AppState, parent: QWidget | None = None, embedded: bool = False) -> None:
         super().__init__(parent)
         self._state = state
+        # embedded: the slices of the automatic-mask window. The frame on screen (not the background setting), its
+        # mask, the candidate regions and the teaching strokes; no drawing tools, no node grid, no result field.
+        self._embedded = bool(embedded)
         self._volume: np.ndarray | None = None
         self._volume_index: int | None = None
         self._vmin = 0.0
@@ -128,7 +133,7 @@ class SliceViewer(QWidget):
         self._hover_artist = None
         self.sliders: dict[str, QSlider] = {}
         self._slider_labels: dict[str, QLabel] = {}
-        self.mask_tools = MaskToolbar(state)
+        self.mask_tools = None if self._embedded else MaskToolbar(state)
         # drawing gesture in progress: plane, shape, points (h, v), preview artists
         self._gesture: dict | None = None
         # teaching stroke in progress: plane, index, points (h, v), label, radius, preview artists
@@ -199,7 +204,13 @@ class SliceViewer(QWidget):
         self.equal_scale.toggled.connect(self._on_equal_scale)
         self.show_mesh.toggled.connect(self._on_show_mesh)
         self.show_subset.toggled.connect(self._on_show_subset)
-        self.mask_tools.settings_changed.connect(self._on_draw_settings_changed)
+        if self.mask_tools is not None:
+            self.mask_tools.settings_changed.connect(self._on_draw_settings_changed)
+        self._state.finder.tool_changed.connect(self.update_brush_cursor)
+        if self._embedded:  # the controls of the main window's slices do not apply here
+            self._controls_row.setVisible(False)
+            self._lattice_label.setVisible(False)
+            self._config_label.setVisible(False)
         self.canvas.mpl_connect("resize_event", lambda _e: self._on_canvas_resized())
 
         self._state.volumes_changed.connect(self._on_volumes_changed)
@@ -304,9 +315,15 @@ class SliceViewer(QWidget):
             return
         self._state.set_display(background_frame=self.background_frame.currentData())
 
+    def _frame_index(self) -> int | None:
+        """The volume drawn: the background setting, or the frame on screen when embedded."""
+        if self._embedded:
+            return self._state.current_frame if self._state.volumes else None
+        return self._state.background_index()
+
     def _update_config_label(self) -> None:
         """Say which configuration is on screen; the field never leaves the reference one."""
-        idx = self._state.background_index()
+        idx = self._frame_index()
         showing = idx is not None and self._state.show_overlay and self._state.result_frame() is not None
         if not showing:
             self._config_label.setText("")
@@ -320,7 +337,7 @@ class SliceViewer(QWidget):
     # ------------------------------------------------------------------ data
     def _load_background(self, reset_sliders: bool) -> None:
         """Read the volume the background is set to; ``reset_sliders`` on a new sequence or frame."""
-        idx = self._state.background_index()
+        idx = self._frame_index()
         if idx is None or idx >= len(self._state.volumes):
             self._volume = None
             self._volume_index = None
@@ -357,8 +374,9 @@ class SliceViewer(QWidget):
                 s.setValue(min(cur, n - 1) if cur is not None else n // 2)
                 s.blockSignals(False)
                 self._state.slice_index[axis] = s.value()
-        self.mask_tools.depth_from.setMaximum(max(nz, ny, nx) - 1)
-        self.mask_tools.depth_to.setMaximum(max(nz, ny, nx) - 1)
+        if self.mask_tools is not None:
+            self.mask_tools.depth_from.setMaximum(max(nz, ny, nx) - 1)
+            self.mask_tools.depth_to.setMaximum(max(nz, ny, nx) - 1)
         self.redraw()
 
     def _on_volumes_changed(self) -> None:
@@ -368,7 +386,7 @@ class SliceViewer(QWidget):
 
     def _on_display_changed(self) -> None:
         """A display change only re-reads the volume when it moved the background to another frame."""
-        if self._state.background_index() != self._volume_index:
+        if self._frame_index() != self._volume_index:
             self._load_background(reset_sliders=False)
         else:
             self.redraw()
@@ -440,7 +458,7 @@ class SliceViewer(QWidget):
             (self.axes[1], vol[wz, iy, wx], (wx, wz), "x", "z", f"XZ  y = {iy}"),
             (self.axes[2], vol[wz, wy, ix], (wy, wz), "y", "z", f"YZ  x = {ix}"),
         ]
-        overlay = self._field_grid()
+        overlay = None if self._embedded else self._field_grid()
         res = self._state.results
         for ax, img, (hs, vs), xl, yl, title in panes:
             # a pane is a few hundred pixels wide; sending a 2048^2 slice to it costs matplotlib
@@ -521,6 +539,7 @@ class SliceViewer(QWidget):
             ax.set_ylim(*v)
         self._draw_strokes(iz, iy, ix)  # last: their width in points needs the final scale of each pane
         self.canvas.draw_idle()
+        self.update_brush_cursor()
 
     # ------------------------------------------------------------------ zoom and pan
     def _axis_length(self, axis: str) -> int:
@@ -608,6 +627,8 @@ class SliceViewer(QWidget):
         finite. "Show grid" and "Show subset" are independent, like pyALDIC's toggles; the label with
         the node count is always filled in.
         """
+        if self._embedded:
+            return
         self._lattice_label.setText("")
         self._lattice_label.setToolTip("")
         if self._volume is None:
@@ -864,6 +885,27 @@ class SliceViewer(QWidget):
             ax = self.axes[PLANE_OF_AXIS.index(stroke.plane)]
             self._stroke_line(ax, stroke.points, stroke.label, stroke.radius).set_gid(STROKE_GID)
 
+    def update_brush_cursor(self) -> None:
+        """With a paint brush chosen, the pointer over the slices is a circle of the brush's size on screen."""
+        from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPixmap
+
+        finder = self._state.finder
+        if finder.tool not in ("leave", "keep") or self._volume is None or not self.axes:
+            self.canvas.unsetCursor()
+            return
+        label = 1 if finder.tool == "leave" else 2
+        radius = finder.brush * self._points_per_voxel(self.axes[0]) * float(self.figure.dpi) / 72.0
+        radius = min(max(radius, BRUSH_CURSOR_MIN_PX), BRUSH_CURSOR_MAX_PX)
+        size = int(2 * radius + 4)
+        pix = QPixmap(size, size)
+        pix.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(STROKE_COLOR[label]), 2))
+        painter.drawEllipse(2, 2, size - 4, size - 4)
+        painter.end()
+        self.canvas.setCursor(QCursor(pix, size // 2, size // 2))
+
     def stroke_artists(self, plane: str) -> int:
         """How many teaching strokes are drawn on the pane of ``plane`` (tests)."""
         ax = self.axes[PLANE_OF_AXIS.index(plane)]
@@ -998,6 +1040,8 @@ class SliceViewer(QWidget):
         if plane is not None and self._paint_event(plane, event):
             return
         if plane is not None and self._pick_candidate(plane, event):
+            return
+        if self.mask_tools is None:
             return
         s = self.mask_tools.settings()
         if s.tool == "none" or plane is None:
@@ -1207,7 +1251,7 @@ class SliceViewer(QWidget):
 
     def _empty_text(self) -> str:
         """What the empty canvas says: how to start, or that the volume file of the frame is missing."""
-        idx = self._state.background_index()
+        idx = self._frame_index()
         if idx is not None and idx < len(self._state.volumes) and self._state.volumes[idx].missing:
             return self.tr(
                 "The volume file of this frame was not found:\n{path}\n\nThe results and settings of the session are "
@@ -1258,4 +1302,5 @@ class SliceViewer(QWidget):
         self._config_label.setToolTip(self.background_frame.toolTip())
         self._fill_background_choices()
         self._update_config_label()
-        self.mask_tools.retranslate_ui()
+        if self.mask_tools is not None:
+            self.mask_tools.retranslate_ui()

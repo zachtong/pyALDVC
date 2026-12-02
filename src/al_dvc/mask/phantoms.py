@@ -125,6 +125,24 @@ def two_textures(
     return finish(vol, background=0.0, noise=noise, seed=seed + 1)
 
 
+def coarse_speckle_with_pores(
+    shape=(96, 128, 128),
+    pores=(((40.0, 50.0, 40.0), 12.0), ((90.0, 85.0, 60.0), 9.0)),
+    sigma: float = 3.0,
+    grey: float = 0.1,
+    seed: int = 0,
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    """Dense, coarse speckle with small flat dark pores (``((x, y, z), radius)``): the material's texture is
+    even only at a scale (about 48 voxels here) twice a pore's diameter, so a search at that scale alone
+    averages the pores away. Returns the volume and the pores."""
+    region = np.zeros(shape, dtype=bool)
+    for centre, radius in pores:
+        region |= sphere(shape, centre, radius)
+    vol = 0.5 + 0.15 * speckle_field(shape, sigma=sigma, seed=seed)
+    vol[region] = grey
+    return finish(vol, background=0.0, noise=0.01, seed=seed + 1), region
+
+
 def attenuate(vol, floor: float = 0.3) -> NDArray[np.float32]:
     """Multiply slice ``z`` by a factor that falls exponentially from 1 at ``z = 0`` to ``floor`` at the last slice."""
     nz = vol.shape[0]

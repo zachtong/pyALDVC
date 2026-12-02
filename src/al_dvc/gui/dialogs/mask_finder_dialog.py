@@ -1,6 +1,9 @@
 """Automatic mask: the regions that cannot be tracked, proposed and then chosen.
 
-A small tool window next to the slices. Two things it can find:
+A window of its own, with its own slices, so that everything about the automatic mask happens in it:
+find, check, teach with a brush, apply. The controls are four numbered steps in a column that scrolls,
+so the window never outgrows the screen; a line under the slices says what to do next. Two things it
+can find:
 
 * regions without texture inside the material -- a void, an inclusion, a destroyed zone -- where the
   speckle that correlation needs is missing. The search proposes candidates; the slices show them
@@ -22,15 +25,16 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
+    QSplitter,
     QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -45,7 +49,7 @@ from ..i18n import tr_noop
 from ..mask_editor import MaskOp
 from ..mask_finder import EXCLUDED, KEPT, TOOLS
 from ..theme import current_colors
-from ..widgets import guard_wheel
+from ..widgets import CollapsibleSection, guard_wheel
 
 METHODS = ("texture", "threshold")
 PAINT_SWATCH = {"leave": "#ff3fd0", "keep": "#3fdc5a", "erase": None}  # as the strokes on the slices
@@ -80,6 +84,10 @@ NOTES = {
     ),
 }
 ADJUST_DELAY_MS = 350  # after the last move of the sensitivity slider
+TABLE_ROWS = 6  # rows of the region list before it scrolls
+STEP_COLUMN_WIDTH = 400  # px, the column of steps
+WINDOW_SIZE = (1380, 860)  # px, at most; never more than SCREEN_SHARE of the screen
+SCREEN_SHARE = 0.9
 OVERVIEW_PIXELS = 300  # the longer side of the overview picture
 OVERVIEW_COLOURS = {KEPT: (255, 184, 26), EXCLUDED: (255, 64, 64)}  # as on the slices
 OVERVIEW_ALPHA = {KEPT: 0.55, EXCLUDED: 0.75}
@@ -145,9 +153,10 @@ class MaskFinderDialog(QDialog):
         self._state = state
         self._finder = state.finder
         self._filling = False
+        self._applied = False  # this frame's mask was set from here: offer to copy it to the other frames
         self.setModal(False)
-        self.setWindowFlag(Qt.WindowType.Tool, True)
-        self.setMinimumWidth(430)
+        # a window of its own (minimise, maximise), not a tool palette: the user works in it
+        self.setWindowFlags(Qt.WindowType.Window)
 
         self.method = QComboBox()
         for key in METHODS:
@@ -192,7 +201,6 @@ class MaskFinderDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.setShowGrid(False)
-        self.table.setMinimumHeight(150)
         header = self.table.horizontalHeader()
         header.setHighlightSections(False)
         for c in (0, 1, 3):
@@ -213,38 +221,7 @@ class MaskFinderDialog(QDialog):
         self._btn_apply.setMinimumHeight(30)
         self._labels = {k: QLabel() for k in ("sensitivity", "scale")}
 
-        texture = QWidget()
-        t_layout = QVBoxLayout(texture)
-        t_layout.setContentsMargins(0, 0, 0, 0)
-        t_layout.setSpacing(8)
-        form = QFormLayout()
-        form.setVerticalSpacing(8)
-        s_row = QHBoxLayout()
-        s_row.addWidget(self.sensitivity, stretch=1)
-        s_row.addWidget(self._sensitivity_value)
-        form.addRow(self._labels["sensitivity"], s_row)
-        sc_row = QHBoxLayout()
-        sc_row.addWidget(self.auto_scale)
-        sc_row.addWidget(self.scale)
-        sc_row.addWidget(self._scale_unit)
-        sc_row.addStretch(1)
-        form.addRow(self._labels["scale"], sc_row)
-        t_layout.addLayout(form)
-        t_layout.addWidget(self.normalise)
-        t_layout.addWidget(self._btn_find)
-        t_layout.addWidget(self._build_paint_group())
-        t_layout.addWidget(self._progress)
-        t_layout.addWidget(self._status)
-        t_layout.addWidget(self._notes)
-        t_layout.addWidget(self._overview)
-        t_layout.addWidget(self.table, stretch=1)
-        pick = QHBoxLayout()
-        pick.addWidget(self._btn_all)
-        pick.addWidget(self._btn_none)
-        pick.addStretch(1)
-        t_layout.addLayout(pick)
-        t_layout.addWidget(self._hint)
-        t_layout.addWidget(self._btn_apply)
+        self._build_steps()
 
         # ---- sample against the background
         self.keep_largest = QCheckBox()
@@ -271,21 +248,62 @@ class MaskFinderDialog(QDialog):
         th_layout.addWidget(self._threshold_status)
         th_layout.addStretch(1)
 
-        self._pages.addWidget(texture)
+        self._pages.addWidget(self._texture_page)
         self._pages.addWidget(threshold)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self._pages)
         self._btn_close = QPushButton()
-        outer = QVBoxLayout(self)
-        outer.setSpacing(10)
+
+        # ---- the slices of this window
+        from ..panels.viewer import SliceViewer
+
+        self.view = SliceViewer(state, self, embedded=True)
+        self._view_frame = QFrame()
+        self._view_frame.setObjectName("finderView")
+        frame_layout = QVBoxLayout(self._view_frame)
+        frame_layout.setContentsMargins(3, 3, 3, 3)
+        frame_layout.addWidget(self.view)
+        self.guide = QLabel()  # what to do next, in a line under the slices
+        self.guide.setWordWrap(True)
+        self.guide.setObjectName("finderGuide")
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(self._view_frame, stretch=1)
+        left_layout.addWidget(self.guide)
+
+        right = QWidget()
+        right.setMinimumWidth(STEP_COLUMN_WIDTH)
+        right.setMaximumWidth(int(STEP_COLUMN_WIDTH * 1.4))
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(6, 0, 0, 0)
         top = QHBoxLayout()
         top.addWidget(self._method_label)
         top.addWidget(self.method, stretch=1)
-        outer.addLayout(top)
-        outer.addWidget(self._pages, stretch=1)
+        right_layout.addLayout(top)
+        right_layout.addWidget(scroll, stretch=1)
+        self._steps_scroll = scroll
+        self._pages.currentChanged.connect(lambda i: self._apply_box.setVisible(i == 0))
+        right_layout.addWidget(self._apply_box)
         bottom = QHBoxLayout()
         bottom.addStretch(1)
         bottom.addWidget(self._btn_close)
-        outer.addLayout(bottom)
+        right_layout.addLayout(bottom)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setChildrenCollapsible(False)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.addWidget(splitter)
         guard_wheel(self)
+        self._fit_to_screen()
 
         self.method.currentIndexChanged.connect(self._pages.setCurrentIndex)
         self.sensitivity.valueChanged.connect(self._on_sensitivity)
@@ -302,6 +320,11 @@ class MaskFinderDialog(QDialog):
         self._finder.changed.connect(self._refresh_paint)
         self._finder.strokes_changed.connect(self._refresh_paint)
         self._finder.tool_changed.connect(self._sync_paint_tool)
+        for signal in (self._finder.changed, self._finder.strokes_changed, self._finder.tool_changed, self._finder.search_state):
+            signal.connect(lambda *_a: self._update_guide())
+        self._state.current_frame_changed.connect(lambda _i: self._update_frame())
+        self._state.volumes_changed.connect(self._update_frame)
+        self._state.mask_changed.connect(self._update_frame)
         self._finder.search_state.connect(self._on_search_state)
         self._finder.progress.connect(self._on_progress)
         self._state.auto_mask_state.connect(self._on_threshold_state)
@@ -316,10 +339,12 @@ class MaskFinderDialog(QDialog):
         """The search parameters on the controls, as :class:`al_dvc.mask.TextureMaskParams`."""
         from al_dvc.mask import TextureMaskParams
 
+        automatic = self.auto_scale.isChecked()
         return TextureMaskParams(
-            scale=None if self.auto_scale.isChecked() else float(self.scale.value()),
+            scale=None if automatic else float(self.scale.value()),
             sensitivity=self.sensitivity.value() / 100.0,
             normalise_slices=self.normalise.isChecked(),
+            multiscale=automatic,  # automatic searches every size; a size typed in is searched alone
         )
 
     def _on_sensitivity(self, value: int) -> None:
@@ -386,6 +411,7 @@ class MaskFinderDialog(QDialog):
         try:
             regions = () if cand is None else cand.regions
             self.table.setRowCount(len(regions))
+            self._fit_table(len(regions))
             total = float(cand.labels.size) if cand is not None else 1.0
             for row, region in enumerate(regions):
                 label = int(region.label)
@@ -498,10 +524,12 @@ class MaskFinderDialog(QDialog):
             self._state.log(f"the regions could not be applied to the mask: {exc}", "error")
             return
         if done:
+            self._applied = True
             self._state.log(
                 self.tr("{n} region(s) excluded from the mask ({voxels} voxels); undo reverses it.").format(n=n, voxels=voxels)
             )
             self._status.setText(self.tr("Applied to the mask. Undo on the mask toolbar reverses it."))
+            self._update_frame()
 
     # ------------------------------------------------------------------ the intensity threshold
     def _on_threshold(self) -> None:
@@ -534,9 +562,86 @@ class MaskFinderDialog(QDialog):
         self.refresh()
 
     # ------------------------------------------------------------------ teaching by painting
-    def _build_paint_group(self) -> QGroupBox:
-        self.paint_group = QGroupBox()
+    @staticmethod
+    def _step(title_widget: QLabel) -> tuple[QFrame, QVBoxLayout]:
+        """A numbered step: a frame with its title on top."""
+        box = QFrame()
+        box.setObjectName("finderStep")
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(6)
+        title_widget.setObjectName("sectionTitle")
+        layout.addWidget(title_widget)
+        return box, layout
+
+    @staticmethod
+    def _note() -> QLabel:
+        label = QLabel()
+        label.setObjectName("hint")
+        label.setWordWrap(True)
+        return label
+
+    def _build_steps(self) -> None:
+        """The four steps of the texture search, one widget per row."""
+        self._texture_page = QWidget()
+        page = QVBoxLayout(self._texture_page)
+        page.setContentsMargins(0, 0, 4, 0)
+        page.setSpacing(10)
+        self._step_titles = {k: QLabel() for k in ("find", "check", "teach", "apply")}
+
+        # 1. find
+        box, lay = self._step(self._step_titles["find"])
+        self._find_note = self._note()
+        lay.addWidget(self._find_note)
+        lay.addWidget(self._labels["sensitivity"])
+        ends = QHBoxLayout()
+        self._cautious = QLabel()
+        self._cautious.setObjectName("hint")
+        self._thorough = QLabel()
+        self._thorough.setObjectName("hint")
+        ends.addWidget(self._cautious)
+        ends.addWidget(self.sensitivity, stretch=1)
+        ends.addWidget(self._thorough)
+        ends.addWidget(self._sensitivity_value)
+        lay.addLayout(ends)
+        self._sensitivity_note = self._note()
+        lay.addWidget(self._sensitivity_note)
+        self.advanced = CollapsibleSection("", expanded=False)
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(self.auto_scale)
+        scale_row.addWidget(self.scale)
+        scale_row.addWidget(self._scale_unit)
+        scale_row.addStretch(1)
+        self.advanced.add_widget(self._labels["scale"])
+        self.advanced.add_layout(scale_row)
+        self._scale_note = self._note()
+        self.advanced.add_widget(self._scale_note)
+        self.advanced.add_widget(self.normalise)
+        lay.addWidget(self.advanced)
+        self._btn_find.setProperty("class", "btn-primary")
+        self._btn_find.setMinimumHeight(30)
+        lay.addWidget(self._btn_find)
+        lay.addWidget(self._progress)
+        lay.addWidget(self._status)
+        lay.addWidget(self._notes)
+        page.addWidget(box)
+
+        # 2. check
+        box, lay = self._step(self._step_titles["check"])
+        lay.addWidget(self._hint)
+        lay.addWidget(self._overview)
+        lay.addWidget(self.table)
+        lay.addWidget(self._btn_all)
+        lay.addWidget(self._btn_none)
+        page.addWidget(box)
+
+        # 3. teach with a brush (folded: most searches need no teaching)
+        self.teach = CollapsibleSection("", expanded=False)
+        self._teach_note = self._note()
+        self.teach.add_widget(self._teach_note)
         self.paint_buttons: dict[str, QPushButton] = {}
+        tools = QHBoxLayout()
+        tools.setSpacing(4)
         for key in TOOLS:
             button = QPushButton()
             button.setCheckable(True)
@@ -547,47 +652,74 @@ class MaskFinderDialog(QDialog):
                 button.setIcon(QIcon(swatch))
             button.clicked.connect(lambda checked, k=key: self._finder.set_tool(k if checked else None))
             self.paint_buttons[key] = button
+            tools.addWidget(button)
+        self._paint_off = QPushButton()
+        self._paint_off.clicked.connect(lambda: self._finder.set_tool(None))
+        tools.addWidget(self._paint_off)
+        self.teach.add_layout(tools)
+        brush_row = QHBoxLayout()
+        self._brush_label = QLabel()
         self.brush = QSpinBox()
         self.brush.setRange(*BRUSH_RANGE)
         self.brush.setValue(int(round(self._finder.brush)))
-        self.brush.setFixedWidth(64)
+        self.brush.setFixedWidth(80)
         self.brush.valueChanged.connect(lambda v: self._finder.set_brush(float(v)))
-        self._brush_label = QLabel()
+        brush_row.addWidget(self._brush_label)
+        brush_row.addWidget(self.brush)
+        brush_row.addStretch(1)
+        self.teach.add_layout(brush_row)
+        self.learn_button = QPushButton()
+        self.learn_button.setMinimumHeight(30)
+        self.learn_button.clicked.connect(self._on_learn)
+        self.teach.add_widget(self.learn_button)
+        self.auto_learn = QCheckBox()
+        self.auto_learn.toggled.connect(self._on_auto_learn)
+        self.teach.add_widget(self.auto_learn)
+        edit_row = QHBoxLayout()
         self.undo_stroke = QPushButton()
         self.clear_strokes = QPushButton()
         self.undo_stroke.clicked.connect(self._finder.undo_stroke)
         self.clear_strokes.clicked.connect(self._finder.clear_strokes)
-        self.paint_status = QLabel()
-        self.paint_status.setObjectName("hint")
-        self.paint_status.setWordWrap(True)
+        edit_row.addWidget(self.undo_stroke)
+        edit_row.addWidget(self.clear_strokes)
+        self.teach.add_layout(edit_row)
+        self.paint_status = self._note()
+        self.teach.add_widget(self.paint_status)
         self.borrowed_note = QLabel()
         self.borrowed_note.setWordWrap(True)
         self.borrowed_note.setVisible(False)
-        self._paint_hint = QLabel()
-        self._paint_hint.setObjectName("hint")
-        self._paint_hint.setWordWrap(True)
-        box = QVBoxLayout(self.paint_group)
-        box.setSpacing(6)
-        tools = QHBoxLayout()
-        for key in TOOLS:
-            tools.addWidget(self.paint_buttons[key])
-        tools.addStretch(1)
-        box.addLayout(tools)
-        row = QHBoxLayout()
-        row.addWidget(self._brush_label)
-        row.addWidget(self.brush)
-        row.addStretch(1)
-        row.addWidget(self.undo_stroke)
-        row.addWidget(self.clear_strokes)
-        box.addLayout(row)
-        box.addWidget(self._paint_hint)
-        box.addWidget(self.paint_status)
-        box.addWidget(self.borrowed_note)
+        self.teach.add_widget(self.borrowed_note)
+        self.teach.toggled.connect(lambda open_: None if open_ else self._finder.set_tool(None))
+        page.addWidget(self.teach)
+
+        # 4. apply
+        box, lay = self._step(self._step_titles["apply"])
+        self._btn_apply.setMinimumHeight(34)
+        lay.addWidget(self._btn_apply)
+        self._apply_note = self._note()
+        lay.addWidget(self._apply_note)
+        self.copy_all = QPushButton()
+        self.copy_all.clicked.connect(self._on_copy_all)
+        lay.addWidget(self.copy_all)
+        self._apply_box = box  # pinned under the scrolling steps: always in reach, whatever the screen
+        page.addStretch(1)
         self._refresh_paint()
-        return self.paint_group
+
+    def _fit_table(self, rows: int) -> None:
+        """The list is as tall as its rows, up to TABLE_ROWS of them; then it scrolls."""
+        shown = min(max(rows, 1), TABLE_ROWS)
+        header = max(self.table.horizontalHeader().height(), self.table.horizontalHeader().sizeHint().height())
+        height = header + shown * self.table.verticalHeader().defaultSectionSize() + 2 * self.table.frameWidth() + 2
+        self.table.setFixedHeight(height)
 
     def _sync_paint_tool(self) -> None:
-        """The buttons follow the finder's tool (one at most is down), the box its brush."""
+        """The buttons follow the finder's tool (one at most is down), the box its brush; a brush chosen (here or
+        by a test) opens step 3 and brings it into view."""
+        if self._finder.tool is not None:
+            if not self.teach.expanded:
+                self.teach.toggle()
+            # after the layout has opened the step, so its last control is where the scroll goes
+            QTimer.singleShot(0, lambda: self._steps_scroll.ensureWidgetVisible(self.borrowed_note, 0, 40))
         for key, button in self.paint_buttons.items():
             button.blockSignals(True)
             button.setChecked(self._finder.tool == key)
@@ -607,6 +739,17 @@ class MaskFinderDialog(QDialog):
         has = bool(strokes)
         self.undo_stroke.setEnabled(has)
         self.clear_strokes.setEnabled(has)
+        pending = self._finder.unlearned() and not self._finder.running()
+        self.learn_button.setEnabled(pending)
+        self.learn_button.setProperty("class", "btn-primary" if pending else "")
+        self.learn_button.style().unpolish(self.learn_button)
+        self.learn_button.style().polish(self.learn_button)
+        if pending:
+            self.learn_button.setText(self.tr("Learn from the strokes ({n} stroke(s), not learnt yet)").format(n=len(strokes)))
+        elif has:
+            self.learn_button.setText(self.tr("Learnt from {n} stroke(s)").format(n=len(strokes)))
+        else:
+            self.learn_button.setText(self.tr("Learn from the strokes"))
         cand = self._finder.visible()
         model = cand.model if cand is not None and cand.strokes else None
         if not has:
@@ -629,6 +772,114 @@ class MaskFinderDialog(QDialog):
         self.borrowed_note.setStyleSheet(f"color: {current_colors().WARNING};")
         self.borrowed_note.setVisible(borrowed is not None)
 
+    def _on_learn(self) -> None:
+        try:
+            self._finder.set_search_params(self.params())
+        except ValueError as exc:
+            self._status.setText(str(exc))
+            return
+        self._finder.learn()
+
+    def _on_auto_learn(self, on: bool) -> None:
+        self._finder.auto_learn = bool(on)
+        if on and self._finder.unlearned():
+            self._on_learn()
+
+    def _on_copy_all(self) -> None:
+        self._state.copy_mask_to_all_frames()  # logs itself; undo on the mask toolbar reverses it
+        self._update_frame()
+
+    def _update_frame(self) -> None:
+        """The title and step 4 name the frame the result goes to, and what a mask there is."""
+        volumes = self._state.volumes
+        if not volumes:
+            self.setWindowTitle(self.tr("Automatic mask"))
+            return
+        frame = min(self._state.current_frame, len(volumes) - 1)
+        name = volumes[frame].name
+        if frame == 0:
+            self.setWindowTitle(self.tr("Automatic mask - frame 0 ({name}), the reference").format(name=name))
+            self._btn_apply.setText(self.tr("Apply to the region of interest (frame 0)"))
+            self._apply_note.setText(
+                self.tr(
+                    "The regions marked red leave the region of interest of the analysis. Undo on the mask toolbar reverses it."
+                )
+            )
+        else:
+            self.setWindowTitle(self.tr("Automatic mask - frame {n} ({name})").format(n=frame, name=name))
+            self._btn_apply.setText(self.tr("Apply to the mask of frame {n}").format(n=frame))
+            self._apply_note.setText(
+                self.tr(
+                    "This frame is not the reference: its mask only hides its own voxels. The region of interest is the "
+                    "mask of frame 0."
+                )
+            )
+        self.copy_all.setVisible(self._applied and len(volumes) > 1)
+        self.copy_all.setEnabled(self._state.current_mask() is not None)
+
+    def _update_guide(self) -> None:
+        """The line under the slices says what to do next; the frame around them shows the brush in use."""
+        finder = self._finder
+        cand = finder.visible()
+        colors = current_colors()
+        border = colors.BORDER
+        if finder.running():
+            text = self.tr("Searching... the slices show the result when it is done.")
+        elif finder.tool in ("leave", "keep"):
+            border = PAINT_SWATCH[finder.tool]
+            what = self.tr("what cannot be tracked") if finder.tool == "leave" else self.tr("material to keep")
+            text = self.tr(
+                "Painting: drag on a slice over {what}. Scroll to zoom. When done, press 'Learn from the strokes' "
+                "(step 3); press 'Off' to stop painting."
+            ).format(what=what)
+        elif finder.tool == "erase":
+            text = self.tr("Erasing: click a stroke on the slices to remove it. Press 'Off' to stop.")
+        elif cand is None:
+            text = self.tr(
+                "Step 1: press 'Find regions' to look for regions that cannot be tracked (voids, inclusions, featureless "
+                "zones). Thin cracks are not found: draw them with the shape tools of the main window."
+            )
+        elif not cand.regions:
+            text = self.tr(
+                "Nothing found. Move the detection towards 'thorough', or teach it with a brush (step 3) if you can see "
+                "regions it missed."
+            )
+        else:
+            text = self.tr(
+                "Step 2: red regions will be left out, amber ones kept. Click a region on the slices to switch it. "
+                "Then apply it (step 4), or teach it with a brush (step 3) if it is wrong."
+            )
+        if finder.unlearned() and not finder.running():
+            text += " " + self.tr("Strokes not learnt yet: press 'Learn from the strokes'.")
+        self.guide.setText(text)
+        self.guide.setStyleSheet(
+            f"QLabel#finderGuide {{ background: {colors.BG_PANEL}; border: 1px solid {colors.BORDER}; "
+            f"border-radius: 4px; padding: 6px; color: {colors.TEXT_PRIMARY}; }}"
+        )
+        self._view_frame.setStyleSheet(f"QFrame#finderView {{ border: 2px solid {border}; border-radius: 4px; }}")
+        for key, button in self.paint_buttons.items():
+            on = finder.tool == key
+            button.setChecked(on)
+            ring = PAINT_SWATCH[key] or colors.ACCENT
+            button.setStyleSheet(f"QPushButton {{ border: 2px solid {ring}; font-weight: bold; }}" if on else "")
+        self._paint_off.setEnabled(finder.tool is not None)
+
+    def _fit_to_screen(self) -> None:
+        """Open at a size the screen holds: the steps scroll, the window never runs off it."""
+        screen = self.screen() or (self.parent().screen() if self.parent() is not None else None)
+        width, height = WINDOW_SIZE
+        if screen is not None:
+            area = screen.availableGeometry()
+            width = min(width, int(area.width() * SCREEN_SHARE))
+            height = min(height, int(area.height() * SCREEN_SHARE))
+        self.resize(width, height)
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().showEvent(event)
+        self.view._on_volumes_changed()  # the slices of the frame on screen now
+        self._update_frame()
+        self._update_guide()
+
     # ------------------------------------------------------------------ window
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._adjust.stop()
@@ -644,12 +895,46 @@ class MaskFinderDialog(QDialog):
         self._method_label.setText(self.tr("Find"))
         self.method.setItemText(0, self.tr("Regions without texture (voids, inclusions)"))
         self.method.setItemText(1, self.tr("The sample against its background"))
-        self._labels["sensitivity"].setText(self.tr("Sensitivity"))
+        self._step_titles["find"].setText(self.tr("1  Find"))
+        self._step_titles["check"].setText(self.tr("2  Check"))
+        self._step_titles["apply"].setText(self.tr("4  Apply"))
+        self.teach.set_title(self.tr("3  Not right? Teach it with a brush"))
+        self.advanced.set_title(self.tr("Advanced"))
+        self._find_note.setText(
+            self.tr(
+                "Finds the regions a subset cannot track because they have no texture: voids, inclusions, featureless "
+                "zones, empty space around the sample. Thin cracks are not found; draw them by hand."
+            )
+        )
+        self._cautious.setText(self.tr("cautious"))
+        self._thorough.setText(self.tr("thorough"))
+        self._sensitivity_note.setText(
+            self.tr(
+                "Cautious: only what clearly has no texture. Thorough: also weakly textured zones and smaller regions, "
+                "with more false ones."
+            )
+        )
+        self._scale_note.setText(
+            self.tr(
+                "Automatic searches every size, from the smallest the texture of the scan allows up. A size typed "
+                "in is searched alone: regions much smaller than it are not found."
+            )
+        )
+        self._teach_note.setText(
+            self.tr(
+                "1. Choose a brush and drag on the slices on the left: magenta over what to leave out, green over "
+                "material to keep. 2. Press 'Learn from the strokes'. The regions are then learnt from your strokes."
+            )
+        )
+        self._paint_off.setText(self.tr("Off"))
+        self.auto_learn.setText(self.tr("Learn after every stroke"))
+        self.copy_all.setText(self.tr("Copy this mask to all frames"))
+        self._labels["sensitivity"].setText(self.tr("Detection"))
         self.sensitivity.setToolTip(
             self.tr("Higher finds fainter and smaller regions, and more false ones; lower keeps only the clear ones")
         )
         self._sensitivity_value.setText(str(self.sensitivity.value()))
-        self._labels["scale"].setText(self.tr("Scale"))
+        self._labels["scale"].setText(self.tr("Smallest region found"))
         self.auto_scale.setText(self.tr("automatic"))
         self.scale.setToolTip(
             self.tr(
@@ -663,11 +948,12 @@ class MaskFinderDialog(QDialog):
         )
         self._btn_find.setText(self.tr("Cancel") if self._finder.running() else self.tr("Find regions"))
         self.table.setHorizontalHeaderLabels([self.tr("Exclude"), self.tr("#"), self.tr("Size"), self.tr("Kind")])
-        self._btn_all.setText(self.tr("Exclude all"))
-        self._btn_none.setText(self.tr("Keep all"))
+        self._btn_all.setText(self.tr("Mark every region to be left out"))
+        self._btn_none.setText(self.tr("Mark every region to be kept"))
         self._hint.setText(
             self.tr(
-                "Click a region on the slices to exclude it or keep it. Red: excluded from the analysis. Amber: found, but kept."
+                "Red: will be left out of the analysis. Amber: found, but kept. Click a region on the slices, or tick it "
+                "in the list, to switch it. The picture shows every region at once; click one to go to it."
             )
         )
         self._overview.setToolTip(self.tr("Every region found, seen along z. Click one to go to it on the slices."))
@@ -682,7 +968,6 @@ class MaskFinderDialog(QDialog):
         self.fill_holes.setText(self.tr("Fill enclosed holes"))
         self._btn_threshold.setText(self.tr("Cancel") if self._state.auto_mask_running() else self.tr("Compute the mask"))
         self._btn_close.setText(self.tr("Close"))
-        self.paint_group.setTitle(self.tr("Teach by painting"))
         names = {"leave": self.tr("Leave out"), "keep": self.tr("Keep"), "erase": self.tr("Erase")}
         tips = {
             "leave": self.tr("Paint over what cannot be tracked (drag on a slice)"),
@@ -697,13 +982,14 @@ class MaskFinderDialog(QDialog):
         self.brush.setSuffix(" vx")
         self.undo_stroke.setText(self.tr("Undo stroke"))
         self.clear_strokes.setText(self.tr("Clear strokes"))
-        self._paint_hint.setText(self.tr("Paint over what to leave out and over what to keep: the regions follow your strokes."))
-        self.paint_group.setToolTip(
+        self.teach.setToolTip(
             self.tr(
                 "When the regions found are not the ones you mean, paint a few strokes over what to leave out and "
                 "over what to keep: the regions are then learnt from your strokes. A void found by the search keeps "
                 "its outline; your strokes decide whether it is left out. Choose a tool again to stop painting."
             )
         )
+        self._update_frame()
+        self._update_guide()
         self._refresh_paint()
         self._update_unit()

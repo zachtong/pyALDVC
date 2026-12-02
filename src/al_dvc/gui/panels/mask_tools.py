@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSizePolicy,
     QSpinBox,
     QVBoxLayout,
@@ -40,7 +41,7 @@ MODES = ("add", "cut", "replace")  # combo order kept for callers that address m
 DEPTHS = ("all", "current", "range")
 TARGETS = ("current", "all")
 MASK_FILTER = "Mask volumes (*.tif *.tiff *.npy);;All files (*)"
-EDIT_BUTTONS = ("auto", "undo", "redo", "invert", "fill", "clear", "remove", "save")
+EDIT_BUTTONS = ("undo", "redo", "invert", "fill", "clear", "remove")  # icons; the rest have words
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,11 @@ class MaskToolbar(QWidget):
         self.show_mask = QCheckBox()
         self.show_mask.setChecked(state.show_mask)
         self._btn = {k: tool_button(k) for k in EDIT_BUTTONS}
+        # labelled: a wand icon went unnoticed, and loading a mask file sat under the volume list as "Set mask..."
+        self._btn["auto"] = QPushButton()
+        self._btn["auto"].setMinimumHeight(30)
+        self._btn["load"] = QPushButton()
+        self._btn["save"] = QPushButton()
         self._labels = {k: QLabel() for k in ("tool", "mode", "depth", "to", "radius", "target")}
         self._labels["to"].setText("-")
         # which frame a drawing goes to: users took the frame on screen for the reference and drew the region of
@@ -146,9 +152,14 @@ class MaskToolbar(QWidget):
         row3.setSpacing(2)
         for k in EDIT_BUTTONS:
             row3.addWidget(self._btn[k])
-            if k in ("auto", "redo", "clear"):
+            if k in ("redo", "clear"):
                 row3.addSpacing(8)
         row3.addStretch(1)
+        row_auto = QHBoxLayout()
+        row_auto.addWidget(self._btn["auto"], stretch=1)
+        row_files = QHBoxLayout()
+        row_files.addWidget(self._btn["load"])
+        row_files.addWidget(self._btn["save"])
         row4 = QHBoxLayout()
         row4.setSpacing(6)
         row4.addWidget(self._labels["target"])
@@ -157,7 +168,7 @@ class MaskToolbar(QWidget):
         row4.addWidget(self.show_mask)
         row4.addWidget(self._status, 1)
         layout.addWidget(self.drawing_on)
-        for row in (row1, row2, row_depth, row3, row4):
+        for row in (row_auto, row1, row2, row_depth, row3, row_files, row4):
             layout.addLayout(row)
         for key in ("tool", "mode", "depth", "target"):
             self._labels[key].setFixedWidth(58)
@@ -174,6 +185,7 @@ class MaskToolbar(QWidget):
         self._btn["clear"].clicked.connect(lambda: self._state.apply_mask_op(MaskOp("empty")))
         self._btn["remove"].clicked.connect(lambda: self._state.remove_mask())
         self._btn["save"].clicked.connect(self._on_save)
+        self._btn["load"].clicked.connect(self._on_load)
         self.target.currentIndexChanged.connect(self._on_target_index)
         self._btn_copy_all.clicked.connect(self._on_copy_all)
         self.show_mask.toggled.connect(lambda v: self._state.set_mask_display(show=bool(v)))
@@ -319,6 +331,27 @@ class MaskToolbar(QWidget):
         else:
             self._status.setText(self.tr("Automatic mask failed; see the log."))
 
+    def _on_load(self) -> None:
+        """A mask file for the frame on screen (True = material); for frame 0 it is the region of interest."""
+        from PySide6.QtWidgets import QMessageBox
+
+        from ..widgets import headless
+        from .volume_panel import VOLUME_FILTER
+
+        if not self._state.volumes:
+            return
+        frame = self._state.current_frame
+        path, _ = QFileDialog.getOpenFileName(self, self.tr("Mask volume (True = material)"), "", VOLUME_FILTER)
+        if not path:
+            return
+        problem = self._state.mask_size_problem(frame, path)
+        if problem:
+            self._state.log(problem, "error")
+            if not headless():
+                QMessageBox.warning(self, self.tr("Mask not attached"), problem)
+            return
+        self._state.set_mask(frame, path=path)
+
     def _on_save(self) -> None:
         if self._state.current_mask() is None:
             return
@@ -380,6 +413,7 @@ class MaskToolbar(QWidget):
         self._btn["undo"].setEnabled(ed is not None and ed.can_undo and not running)
         self._btn["redo"].setEnabled(ed is not None and ed.can_redo and not running)
         self._btn["auto"].setEnabled(has_volume)  # start, or cancel while it runs
+        self._btn["load"].setEnabled(has_volume)
         for key in ("invert", "fill", "clear"):
             self._btn[key].setEnabled(has_volume and not running)
         mask = self._state.current_mask() if has_volume else None
@@ -452,7 +486,10 @@ class MaskToolbar(QWidget):
             self.tr("Copy to all frames: give every frame this frame's mask (the undo button reverses it)")
         )
         tips = {
-            "auto": self.tr("Automatic mask: find the regions without texture, or the sample against its background..."),
+            "auto": self.tr(
+                "Open the automatic-mask window: find the regions without texture, or the sample against its background"
+            ),
+            "load": self.tr("Load a mask file (True = material) for the frame on screen"),
             "undo": self.tr("Undo"),
             "redo": self.tr("Redo"),
             "invert": self.tr("Invert"),
@@ -463,6 +500,10 @@ class MaskToolbar(QWidget):
         }
         for key, text in tips.items():
             self._btn[key].setToolTip(text)
+        if not self._state.auto_mask_running():
+            self._btn["auto"].setText(self.tr("Find untrackable regions..."))
+        self._btn["load"].setText(self.tr("Load mask..."))
+        self._btn["save"].setText(self.tr("Save mask..."))
         self.show_mask.setText(self.tr("Show mask"))
         if self._finder_dialog is not None:
             self._finder_dialog.retranslate_ui()

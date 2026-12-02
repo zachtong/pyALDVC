@@ -64,7 +64,9 @@ def test_params_round_trip_through_json():
     again = TextureMaskParams.from_dict(json.loads(json.dumps(p.as_dict())))
     assert again == p
     assert again.feature_size == (2.0, 2.0, 6.0)
-    assert TextureMaskParams.from_dict({}) == TextureMaskParams()
+    # settings saved before the search below the scale existed replay without it, as they were made
+    assert TextureMaskParams.from_dict({}) == TextureMaskParams(multiscale=False)
+    assert TextureMaskParams().multiscale and TextureMaskParams.from_dict({"multiscale": True}).multiscale
     assert TextureMaskParams.from_dict({"sensitivity": 0.2, "added_in_a_later_version": 1}).sensitivity == 0.2
 
 
@@ -173,7 +175,7 @@ def test_sensitivity_grows_the_regions_and_never_shrinks_them(bead_void):
 
 
 def test_segmenting_a_field_is_the_whole_computation(bead_void, bead_result):
-    again = segment_field(texture_field(bead_void[0]))
+    again = segment_field(texture_field(bead_void[0], fine=True))  # the default search also measures fine blocks
     assert np.array_equal(again.labels, bead_result.labels)
     assert again.regions == bead_result.regions and again.params == bead_result.params
 
@@ -413,7 +415,9 @@ def test_same_input_same_labels_and_exact_replay(bead_void, bead_result):
     assert np.array_equal(again.labels, bead_result.labels)
     assert again.regions == bead_result.regions
     filled = bead_result.params
-    assert filled.scale is not None and filled.min_region is not None and filled.feature_size is not None
+    # the size floor stays automatic with the search below the scale: each scale has its own
+    assert filled.scale is not None and filled.feature_size is not None and filled.multiscale
+    assert filled.min_region is None
     replay = texture_candidates(vol, params=TextureMaskParams.from_dict(json.loads(json.dumps(filled.as_dict()))))
     assert np.array_equal(replay.labels, bead_result.labels)
     assert replay.params == filled

@@ -24,6 +24,12 @@ How a region is found, on the grid of blocks of the texture field:
 ``sensitivity`` moves both thresholds: the seed threshold from 0.10 to 0.40 of the material's
 texture energy and the grow threshold from 0.40 to 0.60. At the default 0.5 the grow threshold is
 one half, which puts a straight boundary between texture and none where it is.
+
+*Below the scale* (``multiscale``, on by default): the scale at which the material is even can be
+far larger than a void (a 20-voxel pore at a 57-voxel scale). The field then carries a second
+measurement on finer blocks, and :mod:`al_dvc.mask.multiscale` looks for regions at a ladder of
+smaller scales, each judged against the material at that scale. Those regions are added to the ones
+at the scale, where these have none.
 """
 
 from __future__ import annotations
@@ -76,6 +82,8 @@ class TextureMaskParams:
         normalise_slices: compensate depth attenuation (confocal); leave off for CT.
         min_region: smallest region kept, as a physical volume.
         feature_size: correlation length of the texture ``(x, y, z)``, physical (advanced).
+        multiscale: also search at every smaller scale, down to what the texture allows, so that regions
+            smaller than ``scale`` are found too (:mod:`al_dvc.mask.multiscale`).
     """
 
     scale: float | None = None
@@ -83,6 +91,7 @@ class TextureMaskParams:
     normalise_slices: bool = False
     min_region: float | None = None
     feature_size: tuple[float, float, float] | None = None
+    multiscale: bool = True
 
     def __post_init__(self) -> None:
         def number(value, name: str, low: float, strict: bool) -> float:
@@ -106,6 +115,9 @@ class TextureMaskParams:
             object.__setattr__(self, "min_region", number(self.min_region, "min_region", 0.0, False))
         if self.feature_size is not None:
             object.__setattr__(self, "feature_size", as_triple(self.feature_size, "feature_size"))
+        if not isinstance(self.multiscale, (bool, np.bool_)):
+            raise ValueError(f"multiscale must be true or false, got {self.multiscale!r}")
+        object.__setattr__(self, "multiscale", bool(self.multiscale))
 
     def as_dict(self) -> dict:
         """Plain values only, ready for JSON."""
@@ -116,10 +128,16 @@ class TextureMaskParams:
 
     @classmethod
     def from_dict(cls, data: dict | None) -> TextureMaskParams:
-        """The inverse of :meth:`as_dict`; keys of a newer version are ignored, wrong values are an error."""
+        """The inverse of :meth:`as_dict`; keys of a newer version are ignored, wrong values are an error.
+
+        Settings saved before the search below the scale existed have no ``multiscale``: they replay without
+        it, as they were made.
+        """
         data = dict(data or {})
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        out = {k: v for k, v in data.items() if k in known}
+        out.setdefault("multiscale", False)
+        return cls(**out)
 
 
 @dataclass(frozen=True)
@@ -156,6 +174,7 @@ class TextureMaskResult:
     thresholds: tuple[float, float]  # (seed, grow), as fractions of the material's texture energy
     spread: float  # relative spread of the texture level inside the material (0.15 is the aim)
     notes: tuple[str, ...] = ()  # codes, see ``al_dvc.mask.NOTES``
+    scales: tuple[float, ...] = ()  # the smaller scales searched as well (physical), empty without multiscale
 
     def mask(self, exclude: Iterable[int] | None = None) -> NDArray[np.bool_]:
         """``True`` = material. ``exclude`` lists the labels to leave out; ``None`` takes the suggested regions."""
@@ -407,6 +426,16 @@ def segment_field(
     with; they are copied from the field into the result.
     """
     params = params if params is not None else TextureMaskParams()
+    if field.fine is None or not params.multiscale:
+        return _segment(field, params, progress, cancelled)
+    main = _segment(field, params, progress, cancelled)
+    # an automatic size floor stays automatic: the regions below the scale have a floor of their own
+    main = replace(main, params=replace(main.params, min_region=params.min_region))
+    return _with_smaller_scales(field, params, main, cancelled)
+
+
+def _segment(field: TextureField, params: TextureMaskParams, progress, cancelled) -> TextureMaskResult:
+    """The regions of ``field`` at its own scale."""
     seed, grow = thresholds_for(params.sensitivity)
     min_region = params.min_region if params.min_region is not None else default_min_region(field)
     _report(progress, 0.9, STAGE_REGIONS)
@@ -470,6 +499,117 @@ def segment_field(
     )
 
 
+def _taken_on(fine: TextureField, result: TextureMaskResult, every: bool = False) -> NDArray[np.bool_] | None:
+    """Fine blocks whose centre voxel lies in a suggested region of ``result`` (in any of them, with ``every``)."""
+    chosen = [r.label for r in result.regions if r.suggested or every]
+    if not chosen:
+        return None
+    lut = np.zeros(len(result.regions) + 1, dtype=bool)
+    lut[chosen] = True
+    centres = [
+        np.minimum(np.arange(n) * b + b // 2, size - 1)
+        for n, b, size in zip(fine.block_energy.shape, fine.block[::-1], fine.shape)
+    ]
+    return lut[result.labels[np.ix_(*centres)]]
+
+
+def _drop_replaced(main: TextureMaskResult, extra_labels: NDArray) -> TextureMaskResult:
+    """``main`` without its regions that were found but not suggested and that a region below the scale mostly
+    covers: the smaller scale judged that place against the material and found it clear, so its outline replaces
+    the vaguer one."""
+    unsure = [r for r in main.regions if not r.suggested]
+    if not unsure:
+        return main
+    covered = np.bincount(main.labels[extra_labels > 0].ravel(), minlength=len(main.regions) + 1)
+    drop = {r.label for r in unsure if covered[r.label] > 0.5 * r.voxels}
+    if not drop:
+        return main
+    kept = [r for r in main.regions if r.label not in drop]
+    lut = np.zeros(len(main.regions) + 1, dtype=main.labels.dtype)
+    for k, r in enumerate(kept, start=1):
+        lut[r.label] = k
+    return replace(main, labels=lut[main.labels], regions=tuple(replace(r, label=k) for k, r in enumerate(kept, start=1)))
+
+
+def _with_smaller_scales(field: TextureField, params: TextureMaskParams, main: TextureMaskResult, cancelled) -> TextureMaskResult:
+    """``main`` with the regions found below its scale added where it has none, all numbered by size."""
+    from .multiscale import composite_level
+
+    fine = field.fine
+    _, grow = thresholds_for(params.sensitivity)
+    # a painted result is the user's decision: none of its regions is found again or replaced, kept or not
+    painted = "painted" in field.notes
+    taken = _taken_on(fine, main, every=painted)
+    composite, used = composite_level(fine, field.scale, params.sensitivity, grow, taken, cancelled)
+    if composite is None:
+        return replace(main, scales=used)
+    small = replace(fine, level=composite, fine=None, scale=float(used[0]), notes=(), cache={})
+    # the size floor of the regions found below the scale follows the smallest scale searched, unless one is set
+    extra = _segment(small, replace(params, multiscale=False), None, cancelled)
+    if not extra.regions:
+        return replace(main, scales=used)
+    _check(cancelled)
+    if not painted:
+        main = _drop_replaced(main, extra.labels)
+    n_main, n_extra = len(main.regions), len(extra.regions)
+    both = [r for r in main.regions] + [r for r in extra.regions]
+    total = n_main + n_extra
+    dtype = _label_dtype(total)
+    labels = np.zeros(field.shape, dtype=dtype)
+    lut_main = np.arange(n_main + 1, dtype=dtype)  # first numbering: the regions at the scale, then the others
+    lut_extra = np.concatenate([[0], np.arange(n_main + 1, total + 1)]).astype(dtype)
+    labels[...] = lut_main[main.labels]
+    free = labels == 0
+    labels[free] = lut_extra[extra.labels[free]]  # where the regions at the scale have the voxel, they keep it
+    del free
+    counts = count_labels(labels, total)
+    # number them by their size once merged (largest first), dropping a region that lost every voxel
+    order = sorted((k for k in range(1, total + 1) if counts[k] > 0), key=lambda k: (-int(counts[k]), k))
+    if order != list(range(1, total + 1)):
+        lut = np.zeros(total + 1, dtype=dtype)
+        lut[order] = np.arange(1, len(order) + 1)
+        _relabel_slabs(labels, lut)
+    boxes = ndimage.find_objects(labels, max_label=len(order))
+    voxel_volume = math.prod(field.voxel_size)
+    regions = []
+    for new, old in enumerate(order, start=1):
+        region = both[old - 1]
+        seed = region.seed
+        if int(labels[seed]) != new:  # the seed went to a region at the scale: any voxel of the region will do
+            box = boxes[new - 1]
+            local = np.argwhere(labels[box] == new)[0]
+            seed = tuple(int(v + sl.start) for v, sl in zip(local, box))
+        n = int(counts[old])
+        regions.append(
+            replace(region, label=new, voxels=n, volume=float(n * voxel_volume), bbox=tuple(boxes[new - 1]), seed=seed)
+        )
+    return replace(main, labels=labels, regions=tuple(regions), scales=used)
+
+
+COUNT_SLAB_VOXELS = 8_000_000  # labels counted this many voxels at a time (bincount widens them to 64 bits)
+
+
+def _label_dtype(n: int):
+    return np.uint8 if n <= 255 else (np.uint16 if n <= 65535 else np.uint32)
+
+
+def count_labels(labels: NDArray, n: int) -> NDArray[np.int64]:
+    """Voxels of each label ``0..n``, counted slab by slab: a whole-volume ``bincount`` would make a 64-bit copy
+    of a label volume that is 8 bits."""
+    counts = np.zeros(n + 1, dtype=np.int64)
+    per = max(1, COUNT_SLAB_VOXELS // max(1, labels.shape[1] * labels.shape[2]))
+    for z in range(0, labels.shape[0], per):
+        counts += np.bincount(labels[z : z + per].ravel(), minlength=n + 1)[: n + 1]
+    return counts
+
+
+def _relabel_slabs(labels: NDArray, lut: NDArray) -> None:
+    """``labels[...] = lut[labels]`` in place, slab by slab."""
+    per = max(1, COUNT_SLAB_VOXELS // max(1, labels.shape[1] * labels.shape[2]))
+    for z in range(0, labels.shape[0], per):
+        labels[z : z + per] = lut[labels[z : z + per]]
+
+
 def texture_candidates(
     volume,
     voxel_size=(1.0, 1.0, 1.0),
@@ -505,6 +645,7 @@ def texture_candidates(
         scale=params.scale,
         feature_size=params.feature_size,
         normalise_slices=params.normalise_slices,
+        fine=params.multiscale,
         progress=scaled if progress is not None else None,
         cancelled=cancelled,
     )

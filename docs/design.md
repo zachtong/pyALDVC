@@ -651,6 +651,40 @@ clicks + right-click for polygons, Esc cancels) with a live preview, and
 tints the excluded region red. Tests drive the gestures with synthetic
 matplotlib mouse events, so the whole path is covered headless.
 
+### Automatic mask window
+
+`dialogs/mask_finder_dialog.py` is a window of its own (not a tool palette) holding a `SliceViewer`
+in *embedded* mode: no drawing toolbar, node grid or result field, and the frame on screen rather
+than the background setting. The steps are a scrolling column; the apply step is pinned under it,
+and the window opens at most 90 % of the screen's available area. A guide line under the slices
+follows the finder's state; the frame around the slices and the pointer (a circle of the brush's
+size on screen, `SliceViewer.update_brush_cursor`) follow the paint tool. `MaskFinder.auto_learn`
+(off by default) decides whether a stroke starts a search; otherwise `MaskFinder.learn()` does,
+and `unlearned()` tells the window to highlight the button.
+
+### Texture search below the scale
+
+`mask/multiscale.py`. With `TextureMaskParams.multiscale` (the default; settings saved without the
+key replay without it), `texture_field(..., fine=True)` measures the volume twice: on the blocks of
+the automatic scale and on fine blocks (a window of two voxels, at most 8 M blocks), kept as
+`TextureField.fine`. `segment_field` segments at the scale as before, then adds the regions of
+`composite_level`: along a ladder of scales (x1.4) from the finest the fine blocks resolve up to the
+automatic scale, the reference `q(s)` is the 1 % quantile of the level over material blocks (level
+>= 0.5 at twice the scale, beyond reach of anything else); a scale is used when `q(s) >= 0.35`; a
+component of level `< min(grow, 0.8 q)` is a region when it holds a block `< kappa q` (`kappa`
+0.1..0.3 with the sensitivity) and no smaller scale, nor a suggested region at the scale, has it
+already. Its outline is carried outwards by the level at about a third of its scale (blocks below
+that scale's own `0.8 q`, connected to it, within a quarter of its scale). The regions enter the
+ordinary region finder as a composite level on the fine blocks (rescaled so each scale's grow
+threshold falls on the sensitivity's), so walls, the size floor and smooth boundaries apply; a
+region found at the scale but not suggested is replaced where a smaller scale covers most of it.
+The ladder (references and float16 levels) depends on the volume only and is cached on the fine
+field (`TextureField.cache`), so a new sensitivity cuts again in about a second. Gaussian windows
+wider than three blocks run on an averaged-down grid, all on up to 8 threads
+(`gaussian_threads`, exact; `smooth`, 0.1 % of the direct filter). Measured in
+`reports/multiscale_mask.pdf` (`scripts/make_multiscale_report.py`, with an optional benchmark of
+real volumes and truths).
+
 ### 3-D view
 
 `view3d_scene.py` turns a result into pyvista datasets without Qt: the node

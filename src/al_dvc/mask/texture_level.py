@@ -35,7 +35,8 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from typing import Callable
 
 import numpy as np
@@ -61,6 +62,8 @@ PREFILTER_MAX = 1.5  # voxels
 PREFILTER_MIN = 0.35  # voxels; below this the smoothing is skipped along that axis
 SCALE_SIGMAS = 4.0  # the analysis scale is this many standard deviations of the Gaussian window
 MAX_COARSE_VOXELS = 24_000_000  # the coarse grid is kept below this (blocks are enlarged)
+FINE_SIGMA_VOXELS = 2.0  # the fine blocks resolve a window this many voxels wide (standard deviation)
+FINE_MAX_BLOCKS = 8_000_000  # the fine grid is kept below this many blocks (memory of the multi-scale search)
 SLAB_VOXELS = 8_000_000  # voxels read per slab, before the halo
 WORK_BYTES = 1_500_000_000  # memory the slab workers may use together
 SPREAD_TARGET = 0.15  # relative spread of the material's texture level the automatic scale aims at
@@ -115,6 +118,12 @@ class TextureField:
     # texture energy of each block before any averaging, capped at ENERGY_CAP times the material's level, in the
     # squared grey units of the slab statistics (an arbitrary but fixed scale): what the painted mask learns from
     block_energy: NDArray[np.float32] | None = None
+    # the same volume measured on finer blocks, for the search below the scale (al_dvc.mask.multiscale); None when
+    # it was not asked for
+    fine: TextureField | None = None
+    # what is derived from this field and does not depend on the settings applied to it (the ladder of the search
+    # below the scale): filled on first use, dropped with the field
+    cache: dict | None = dataclass_field(default_factory=dict, compare=False, repr=False)
 
     @property
     def sigma_blocks(self) -> tuple[float, float, float]:
@@ -334,7 +343,9 @@ def estimate_feature_size(vol, shape, centre: float, span: float) -> tuple[tuple
 
 
 # ----------------------------------------------------------------------------- blocks
-def choose_blocks(feature_vox, shape, voxel_size, sigma_limit: float | None = None) -> tuple[int, int, int]:
+def choose_blocks(
+    feature_vox, shape, voxel_size, sigma_limit: float | None = None, max_blocks: int = MAX_COARSE_VOXELS
+) -> tuple[int, int, int]:
     """Block edge ``(bx, by, bz)`` in voxels: two features, at least 8 voxels in all, at most ``sigma_limit`` physical."""
     dims = shape[::-1]  # (nx, ny, nz)
     cap = [max(1, n // 2) for n in dims]  # two blocks along an axis wherever it has two voxels
@@ -348,7 +359,7 @@ def choose_blocks(feature_vox, shape, voxel_size, sigma_limit: float | None = No
         i = min(free, key=lambda j: (b[j] * voxel_size[j], j))  # grow the physically smallest edge
         b[i] += 1
     coarse = math.prod(max(1, n // bi) for n, bi in zip(dims, b))
-    while coarse > MAX_COARSE_VOXELS:
+    while coarse > max_blocks:
         free = [i for i in range(3) if b[i] < cap[i]]
         if not free:
             break
@@ -625,8 +636,10 @@ def texture_field(
     feature_size=None,
     normalise_slices: bool = False,
     *,
+    fine: bool = False,
     progress: Progress | None = None,
     cancelled=None,
+    _max_blocks: int = MAX_COARSE_VOXELS,
 ) -> TextureField:
     """Relative texture level of ``volume`` (``(nz, ny, nx)``) on a grid of blocks.
 
@@ -639,6 +652,8 @@ def texture_field(
         feature_size: correlation length of the texture ``(x, y, z)`` or one number, physical;
             ``None`` measures it with :mod:`al_dvc.texture`.
         normalise_slices: divide every z slice by its own material level (depth attenuation).
+        fine: also measure the volume on fine blocks (:attr:`TextureField.fine`), for the search below the
+            scale; a second pass over the volume.
         progress: ``progress(fraction, stage)``.
         cancelled: ``cancelled() -> bool``, asked between slabs; yes raises :class:`TextureMaskCancelled`.
     """
@@ -661,7 +676,10 @@ def texture_field(
 
     dims = shape[::-1]
     thick = [n > 1 for n in dims]
-    block = choose_blocks(feature_vox, shape, d, None if scale is None else scale / SCALE_SIGMAS)
+    block = choose_blocks(feature_vox, shape, d, None if scale is None else scale / SCALE_SIGMAS, _max_blocks)
+    if fine:  # two passes: the progress of the first goes to its half
+        outer = progress
+        progress = (lambda f, stage: outer(0.5 * f, stage)) if outer is not None else None
     sigma_min = max(b * di for b, di, t in zip(block, d, thick) if t)  # a window narrower than a block is no window
     if scale is not None and scale / SCALE_SIGMAS < sigma_min:
         notes.append(NOTE_SCALE_RAISED)
@@ -733,7 +751,24 @@ def texture_field(
     mean_c *= np.float32(span)
     mean_c += np.float32(centre)
     _report(progress, 1.0, STAGE_SCALE)
-    return TextureField(
+    fine_field = None
+    if fine:
+        fine_scale = SCALE_SIGMAS * FINE_SIGMA_VOXELS * min(d)
+        fine_block = choose_blocks(feature_vox, shape, d, fine_scale / SCALE_SIGMAS, FINE_MAX_BLOCKS)
+        if tuple(fine_block) == tuple(block):
+            fine_field = "same"  # the blocks are as fine as they get: the field is its own fine field
+        else:
+            fine_field = texture_field(
+                vol,
+                d,
+                scale=fine_scale,
+                feature_size=tuple(float(f * di) for f, di in zip(feature_vox, d)),
+                normalise_slices=normalise_slices,
+                progress=(lambda f, stage: outer(0.5 + 0.5 * f, stage)) if outer is not None else None,
+                cancelled=cancelled,
+                _max_blocks=FINE_MAX_BLOCKS,
+            )
+    field = TextureField(
         level=level,
         mean=mean_s,
         local_mean=local,
@@ -750,3 +785,8 @@ def texture_field(
         notes=tuple(notes),
         block_energy=var_c,
     )
+    if fine_field == "same":
+        if outer is not None:
+            outer(1.0, STAGE_SCALE)
+        return replace(field, fine=replace(field, cache={}))
+    return replace(field, fine=fine_field) if fine_field is not None else field

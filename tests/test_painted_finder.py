@@ -49,6 +49,7 @@ def window(qapp, phantom):
     w.resize(1400, 900)
     w.show()
     w.state.set_volume_arrays([phantom[0], phantom[0].copy()], ["ref", "def"])
+    w.state.finder.auto_learn = True  # these tests follow every stroke; the button is tested on its own
     qapp.processEvents()
     w.viewer.canvas.draw()
     yield w
@@ -248,6 +249,8 @@ def test_the_paint_controls(window):
     tools = window.viewer.mask_tools
     dialog = tools.open_finder()
     finder = window.state.finder
+    assert not dialog.teach.expanded  # step 3 is folded until it is wanted
+    dialog.teach.toggle()
     buttons = dialog.paint_buttons
     assert set(buttons) == {"leave", "keep", "erase"} and not any(b.isChecked() for b in buttons.values())
     buttons["leave"].click()
@@ -273,3 +276,18 @@ def test_the_paint_controls(window):
     buttons["erase"].click()
     dialog.close()  # closing leaves the painting mode: the slices draw again
     assert finder.tool is None
+
+
+def test_strokes_wait_for_the_learn_button(window, phantom):
+    """By default a stroke is only recorded; the search runs when the user asks for it."""
+    finder = window.state.finder
+    finder.auto_learn = False
+    for stroke in (LEAVE, KEEP_A, KEEP_B):
+        finder.add_stroke(stroke)
+    assert not finder.running() and finder.unlearned() and finder.visible() is None
+    assert finder.learn()
+    _settle(finder)
+    assert not finder.unlearned() and finder.visible().strokes == (LEAVE, KEEP_A, KEEP_B)
+    assert _inside(finder.visible(), phantom[1]) > 0.9
+    finder.undo_stroke()
+    assert finder.unlearned() and not finder.running()  # the last result stays until learnt again

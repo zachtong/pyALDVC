@@ -10,7 +10,8 @@ The candidates belong to the frame they were found on (by its identity, not its 
 frame or the sequence drops them, and a search that ends on another frame is discarded.
 
 Teaching by painting (:mod:`al_dvc.mask.painted`): with a paint tool chosen, a drag on the slices adds a
-stroke "leave out" or "keep", and every stroke starts the search again, now learnt from the strokes. What
+stroke "leave out" or "keep"; :meth:`MaskFinder.learn` searches again, now learnt from the strokes (with
+``auto_learn`` every stroke does). What
 a stroke does not change is not computed again: the texture measurement and the block features are kept
 per frame and settings, the trained probability per set of strokes, so a stroke costs a training and a
 prediction, and a new sensitivity only the regions. A stroke that arrives while a search runs is queued
@@ -80,7 +81,8 @@ def field_key(uid: str, voxel_size, params) -> tuple:
     feature = None if params is None or params.feature_size is None else tuple(params.feature_size)
     scale = None if params is None else params.scale
     normalise = bool(params is not None and params.normalise_slices)
-    return (str(uid), tuple(float(v) for v in voxel_size), scale, normalise, feature)
+    multiscale = bool(params is None or params.multiscale)  # measures fine blocks as well
+    return (str(uid), tuple(float(v) for v in voxel_size), scale, normalise, feature, multiscale)
 
 
 class TextureMaskWorker(QThread):
@@ -144,6 +146,7 @@ class TextureMaskWorker(QThread):
                 params.scale,
                 params.feature_size,
                 params.normalise_slices,
+                fine=params.multiscale,
                 progress=lambda f, stage: self.progress.emit(MEASURE_SHARE * float(f), stage),
                 cancelled=stopped,
             )
@@ -165,13 +168,15 @@ class TextureMaskWorker(QThread):
                 raise TextureMaskCancelled()
             cells = pm.painted_cells(self.strokes, field, 1)
             level = pm.taught_level(field, self.painted[0], params.sensitivity, cells)
-            field = replace(field, level=level, notes=field.notes + ("painted",))
-        return segment_field(
+            # learnt from the strokes at the scale; the regions below it are added and the strokes decide them
+            field = replace(field, level=level, notes=field.notes + ("painted",), cache={})
+        result = segment_field(
             field,
             params,
             progress=lambda f, stage: self.progress.emit(start + (1.0 - start) * float(f), stage),
             cancelled=stopped,
         )
+        return pm.strokes_decide(result, self.strokes) if self.strokes else result
 
     def run(self) -> None:  # noqa: D401 - QThread entry point
         try:
@@ -253,6 +258,9 @@ class MaskFinder(QObject):
         self._strokes_uid: str | None = None
         self.tool: str | None = None  # one of TOOLS; None: clicks on the slices toggle candidates
         self.brush: float = DEFAULT_BRUSH
+        # learn from the strokes only when asked (the "learn" button): a user painting several strokes does not
+        # want a search after each; with this on, every stroke searches again
+        self.auto_learn: bool = False
         self.paint = PaintParams()
         state.current_frame_changed.connect(lambda _i: self._drop_if_stale())
         state.volumes_changed.connect(self._drop_if_stale)
@@ -429,6 +437,24 @@ class MaskFinder(QObject):
             self.brush = radius
             self.tool_changed.emit()
 
+    def learn(self) -> bool:
+        """Search again, learning from the strokes as they are now; False when there is no frame."""
+        if self._current_uid() is None:
+            return False
+        self._restart()
+        return True
+
+    def unlearned(self) -> bool:
+        """The strokes differ from those the candidates on screen were learnt from (strokes to learn, or removed)."""
+        cand = self.visible()
+        learnt = cand.strokes if cand is not None else ()
+        return tuple(self.strokes) != tuple(learnt)
+
+    def _strokes_edited(self) -> None:
+        self.strokes_changed.emit()
+        if self.auto_learn:
+            self._restart()
+
     def add_stroke(self, stroke) -> bool:
         """Learn from one more stroke on the frame on screen; False when there is no frame."""
         uid = self._current_uid()
@@ -438,8 +464,7 @@ class MaskFinder(QObject):
             self.strokes = []
         self._strokes_uid = uid
         self.strokes.append(stroke)
-        self.strokes_changed.emit()
-        self._restart()
+        self._strokes_edited()
         return True
 
     def erase_at(self, plane: str, index: int, h: float, v: float, radius: float) -> bool:
@@ -453,16 +478,14 @@ class MaskFinder(QObject):
         if len(keep) == len(self.strokes):
             return False
         self.strokes = keep
-        self.strokes_changed.emit()
-        self._restart()
+        self._strokes_edited()
         return True
 
     def undo_stroke(self) -> bool:
         if not self.strokes:
             return False
         self.strokes.pop()
-        self.strokes_changed.emit()
-        self._restart()
+        self._strokes_edited()
         return True
 
     def clear_strokes(self) -> None:
@@ -471,8 +494,7 @@ class MaskFinder(QObject):
             return
         self.strokes = []
         self._painted = None
-        self.strokes_changed.emit()
-        self._restart()
+        self._strokes_edited()
 
     # ------------------------------------------------------------------ the choice
     def clear(self) -> None:

@@ -6,6 +6,30 @@ All notable changes to pyALDVC are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- **The automatic mask finds regions smaller than its scale.** The scale at which the material's texture
+  is even can be several times a void (a 20-voxel pore at a 57-voxel scale), which averaged the void
+  away. The search now also looks at a ladder of smaller scales, each judged against the material at
+  that same scale, and draws each region's outline at a finer one (`al_dvc.mask.multiscale`,
+  `TextureMaskParams.multiscale`, on by default). On real volumes with known truths: a spherical void
+  in a confocal collagen gel, the air around a CT cylinder and the pores of a synthetic block are now
+  found (none were at default settings); the negative controls stay clean. A new detection setting
+  reuses what was measured and takes about a second. Teaching by painting keeps these regions, and a
+  stroke on one decides it. For scripts: `texture_candidates` now measures the volume twice by default
+  (`TextureMaskParams(multiscale=False)` for the former search); mask operations saved before replay
+  exactly as they were made.
+
+### Changed
+- **The automatic-mask window is a guided, self-contained tool.** It has its own slices (zoom, pan,
+  painting), four numbered steps (find, check, teach with a brush, apply) in a column that fits the
+  screen, a line that says what to do next, and the frame the result goes to in its title. Teaching
+  by painting learns when you press *Learn from the strokes* (or after every stroke, if chosen); the
+  brush shows as a circle of its size. *Copy this mask to all frames* follows an apply.
+- **Mask entries moved to the region-of-interest section:** *Find untrackable regions...* replaces the
+  wand icon, and *Load mask...* (formerly *Set mask...* under the volume list) sits next to *Save mask...*.
+
 ### Fixed
 - **The Windows bundle of 1.3.0 was not released: its 3-D view still lacked the VTK modules.** The list of the
   modules to bundle came from a probe that rendered a scene before it imported pyvista's lazy modules; the

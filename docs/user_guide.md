@@ -66,64 +66,86 @@ well. Zoomed in, the slices are drawn at full resolution (one screen square
 per voxel once a view is narrow enough), which is how to check that a mask
 edge sits on the wall it should. The drawing tools work at any zoom.
 
-**Automatic mask.** The wand button opens a tool window with two searches.
+**Mask files.** *Load mask...* and *Save mask...* sit with the drawing tools:
+a mask file (True = material) loaded on frame 0 is the region of interest; on
+another frame it hides that frame's own voxels. The volume list's context menu
+still offers *Set mask from file...* for any frame.
 
-* *Regions without texture (voids, inclusions)* looks for the places where a
-  subset would have nothing to track: a void or a dark inclusion among the
-  beads, a bright but uniform inclusion, a destroyed or saturated zone. It
-  measures the local texture (the variance of the grey values, averaged
-  over a neighbourhood several speckles wide) and proposes every connected
-  region where it is low. Nothing is changed until you apply: the regions
-  are drawn on the slices, red when they will be excluded and amber when
-  they are kept, and a click on one (or on its row in the list) switches it.
-  The picture above the list shows every region at once, seen along z; a
-  click there brings the slices to that region. *Apply to the mask* turns the
-  choice into one operation of the mask history: a frame without a mask
-  gets everything but the excluded regions, a frame with a mask loses them.
-  - *Sensitivity* (default 50): higher finds fainter and smaller regions and
-    moves their edges outwards; lower keeps only the clear ones. Moving it
-    redraws the regions in about a second without reading the volume again.
-  - *Scale*: the width of the neighbourhood, automatic by default (about one
-    subset; for sparse beads about five bead spacings). A region narrower
-    than about one scale is not found, and two regions closer together than
-    the scale join. Set it by hand only when the automatic one is clearly
-    wrong; the window warns when the texture of the material is uneven.
-  - *Even out the brightness of the slices*: for confocal stacks that get
-    darker with depth. Leave it off for CT.
-* *Teach by painting*, in the same window, is for the cases the texture
-  search cannot decide: two materials with the same texture and different
-  grey values, a textureless inclusion you want to keep (a stiff particle the
-  subsets split around), a zone whose texture is only weaker. Choose *Leave
-  out* or *Keep* and drag on a slice: every stroke trains a classifier on the
-  strokes so far, and the regions follow within a second or two (the first
-  stroke also measures the texture). *Erase* removes the stroke you click;
-  *Undo stroke* and *Clear strokes* do what they say; choosing the active
-  tool again goes back to clicking regions. Strokes are drawn on the slice
-  they were painted on (magenta: leave out, green: keep).
-  - A void the texture search finds itself keeps the search's outline; your
-    strokes only decide whether it is left out, and a void you did not paint
-    follows the classifier (so painting one void also takes the others of
-    its kind). It is taken or left whole: cut it with the drawing tools
-    afterwards if you need to.
-  - Everything else -- the second texture, a weakly textured zone -- is the
-    classifier's: its outline is learnt, so paint a little on both sides of
-    the edge you care about.
-  - With only one kind painted, the other is borrowed from the texture (the
-    window says so); paint both for better edges.
-  - *Apply to the mask* stores the strokes with the operation, so a session
-    rebuilds the same mask from them.
-* *The sample against its background* is the intensity threshold (Otsu)
-  this button always ran, optionally keeping the largest piece and filling
-  enclosed holes. It suits a bright sample in air; on sparse beads it picks
-  the beads, not the material.
+**Automatic mask.** *Find untrackable regions...* opens a window of its own,
+with its own slices (zoom, pan and the brush work there as in the main window)
+and four numbered steps on the right. The line under the slices always says
+what to do next; the title and the *Apply* button name the frame the result
+goes to. The window opens at a size the screen holds; the steps scroll and
+the *Apply* step stays at the bottom.
 
-The automatic mask works on the frame on screen. For a sequence, apply it on
-frame 0 and use *Copy to all frames*, or search each frame in turn when a
-void moves or grows. The search runs in the background and can be
-cancelled; on a 1024 x 1024 x 100 confocal stack it takes a few seconds.
-From a script, `al_dvc.mask.texture_candidates(volume, voxel_size)` returns
-the candidate regions and `result.mask()` the mask without the suggested
-ones.
+1. *Find.* *Regions without texture (voids, inclusions)* looks for the places
+   where a subset would have nothing to track: a void or a dark inclusion
+   among the beads, a bright but uniform inclusion, a featureless zone, the
+   empty space around a sample. *Find regions* searches the frame on screen
+   in the background (a progress bar; *Cancel* stops it).
+   - *Detection*, from *cautious* to *thorough* (default in the middle):
+     thorough also takes weakly textured zones and smaller regions, with more
+     false ones. Moving it redraws the regions in about a second without
+     reading the volume again.
+   - *Advanced* > *Smallest region found*: *automatic* searches every size,
+     from the smallest the texture allows up to the scale at which the
+     material is even (see below). A size typed in is searched alone, and
+     regions much smaller than it are not found.
+   - *Even out the brightness of the slices*: for confocal stacks that get
+     darker with depth. Leave it off for CT.
+   - Thin cracks are not found at any size: draw them with the shape tools.
+2. *Check.* The regions are drawn on the slices, red when they will be left
+   out and amber when they are kept; a click on one (or its tick in the list)
+   switches it. The picture above the list shows every region at once, seen
+   along z; a click there brings the slices to that region. *Mark every
+   region to be left out / kept* do what they say.
+3. *Not right? Teach it with a brush* (folded until wanted) is for what the
+   search cannot decide: two materials with the same texture and different
+   grey values, a textureless inclusion to keep (a stiff particle the subsets
+   split around), a zone whose texture is only weaker. Choose *Leave out*
+   (magenta) or *Keep* (green) and drag on a slice; the pointer is a circle of
+   the brush's size, and the frame around the slices takes the brush's
+   colour. Paint a few strokes, then press *Learn from the strokes*: the
+   button is highlighted and counts the strokes not learnt yet. *Learn after
+   every stroke* does it after each one instead. *Erase* removes the stroke
+   you click; *Off* stops painting; *Undo stroke* and *Clear strokes* do what
+   they say.
+   - A void the texture search finds itself keeps the search's outline; your
+     strokes only decide whether it is left out, and a void you did not paint
+     follows the classifier (so painting one void also takes the others of
+     its kind). It is taken or left whole: cut it with the drawing tools
+     afterwards if you need to.
+   - Everything else -- the second texture, a weakly textured zone -- is the
+     classifier's: its outline is learnt, so paint a little on both sides of
+     the edge you care about.
+   - With only one kind painted, the other is borrowed from the texture (the
+     window says so); paint both for better edges.
+4. *Apply.* On frame 0, *Apply to the region of interest* takes the red
+   regions out of it; on another frame, the button says that frame's mask
+   only hides its own voxels. It is one operation of the mask history (undo
+   reverses it); painted strokes are stored with it, so a session rebuilds
+   the same mask. After applying, *Copy this mask to all frames* gives every
+   frame the same mask.
+
+*The sample against its background*, the other choice at the top, is the
+intensity threshold (Otsu), optionally keeping the largest piece and filling
+enclosed holes. It suits a bright sample in air; on sparse beads it picks the
+beads, not the material.
+
+**How the sizes are searched.** The texture is judged over a window; the
+automatic window is the one at which the material's texture is even (about
+one subset; for sparse beads about five bead spacings). A void much smaller
+than that window is averaged away in it, so the search also looks at a ladder
+of smaller windows (each 1.4 times the last), down to the smallest at which
+the material itself is still reliably textured: at each, a region must be
+clearly less textured than the material *at that same size*, so the gaps
+between sparse beads or fibres are not taken for voids. A region found at a
+small window is outlined at an even smaller one, so its edge is sharp. On a
+1024 x 1024 x 100 stack the first search takes about 8 s, a new detection
+setting about 1 s. From a script, `al_dvc.mask.texture_candidates(volume,
+voxel_size)` returns the candidate regions (`TextureMaskParams(multiscale=False)`
+searches the one window only) and `result.mask()` the mask without the
+suggested ones.
 
 ### A synthetic case to try
 
