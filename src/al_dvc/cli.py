@@ -521,12 +521,12 @@ def _display_available() -> bool:
 def _opens_window(argv: list[str]) -> bool:
     """``al-dvc`` alone, ``al-dvc session.aldvc`` and ``al-dvc --self-test`` belong to the application, as
     pyALDIC's ``al-dic`` opens its window; every command (``run``, ``batch``, ...) goes to the parser."""
-    return not argv or argv[0] == "--self-test" or argv[0].lower().endswith(".aldvc")
+    return not argv or argv[0] in ("--self-test", "--render-probe") or argv[0].lower().endswith(".aldvc")
 
 
 def _launch_window(argv: list[str]) -> int:
     """Open the application with ``argv`` (a session file, or ``--self-test [report]``)."""
-    if argv[:1] != ["--self-test"] and not _display_available():  # the self-test runs offscreen anywhere
+    if argv[:1] not in (["--self-test"], ["--render-probe"]) and not _display_available():  # these run offscreen
         build_parser().print_help()
         print("\nThere is no display here, so the application cannot open: use one of the commands above.", file=sys.stderr)
         return 2

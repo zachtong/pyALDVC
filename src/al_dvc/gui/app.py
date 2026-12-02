@@ -912,6 +912,10 @@ def main(argv: list[str] | None = None) -> int:
 
     multiprocessing.freeze_support()
     argv = list(sys.argv if argv is None else argv)
+    if "--render-probe" in argv:  # a child of the self-test (see self_test.render_in_child)
+        from .self_test import render_probe
+
+        return render_probe()
     if "--self-test" in argv:
         from .self_test import run_self_test
 

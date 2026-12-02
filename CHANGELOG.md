@@ -12,8 +12,10 @@ All notable changes to pyALDVC are documented here. The format follows
   GitHub Windows runners cannot render (no OpenGL 3.2), the probe failed, the build went on without the
   modules and printed why where the build log hid it. 1.3.0's stricter self-test caught it and the bundle
   was not attached. The imports are now a probe of their own that must succeed (the build stops otherwise),
-  the render probe is optional, the build log shows the spec's notes, and the self-test checks the modules
-  without rendering on a machine without OpenGL 3.2.
+  the render probe is optional, and the build log shows the spec's notes. The self-test renders in a child
+  process (`--render-probe`): VTK crashes rather than fails on a machine without OpenGL 3.2, which took the
+  whole self-test down on the runner; a render that cannot be done there is reported, and the modules are
+  still all checked.
 
 ## [1.3.0] - 2026-12-02
 

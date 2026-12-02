@@ -121,17 +121,55 @@ def check_view3d() -> str:
 
     n = len(view3d_scene.pyvista_lazy_modules())
     head = f"pyvista {pv.__version__}, VTK {vtkVersion.GetVTKVersion()}, {n} VTK modules present"
-    if not view3d_scene.opengl_available():
-        # a machine without OpenGL 3.2 (a build server without a GPU, some remote desktops) cannot render off
-        # screen; the modules are what a bundle can get wrong, and they are all there
-        return f"{head}, render not tried (no OpenGL 3.2 here)"
+    rendered, detail = render_in_child()
+    if not rendered:
+        # a machine without OpenGL 3.2 (a build server without a GPU, some remote desktops) cannot render: VTK
+        # crashes there rather than failing, hence the separate process. The modules are what a bundle can get
+        # wrong, and they are all there; the 3-D tab needs OpenGL 3.2 on the machine it runs on.
+        return f"{head}; no off-screen render on this machine (no OpenGL 3.2?): {detail}"
+    return f"{head}, off-screen render ok"
+
+
+RENDER_PROBE = "--render-probe"
+RENDER_TIMEOUT_S = 180
+BLANK_IMAGE = 3  # exit code of a render that produced a blank image
+
+
+def render_probe() -> int:
+    """``--render-probe``: render a cube off screen and exit 0 when the image is not blank. Run as a child of
+    the self-test, so that a crash of VTK without OpenGL cannot take the self-test down with it."""
+    import pyvista as pv
+
     pl = pv.Plotter(off_screen=True, window_size=(96, 72))
     pl.add_mesh(pv.Cube(), color="orange")
     img = pl.screenshot(None, return_img=True)
     pl.close()
     if img is None or img.std() < 1.0:
-        raise CheckFailed("off-screen render produced a blank image")
-    return f"{head}, off-screen render ok"
+        print("off-screen render produced a blank image", file=sys.stderr)
+        return BLANK_IMAGE
+    print("off-screen render ok")
+    return 0
+
+
+def _render_command() -> list[str]:
+    if getattr(sys, "frozen", False):  # the bundle's own executable
+        return [sys.executable, RENDER_PROBE]
+    return [sys.executable, "-m", "al_dvc", RENDER_PROBE]
+
+
+def render_in_child() -> tuple[bool, str]:
+    """``(rendered, detail)`` of :func:`render_probe` run in a child process."""
+    import subprocess
+
+    env = {**os.environ, "QT_QPA_PLATFORM": os.environ.get("QT_QPA_PLATFORM", "offscreen")}
+    try:
+        out = subprocess.run(_render_command(), capture_output=True, text=True, timeout=RENDER_TIMEOUT_S, env=env)
+    except Exception as exc:  # timeout, or the executable could not start
+        return False, f"{type(exc).__name__}: {exc}"
+    if out.returncode == 0:
+        return True, "ok"
+    lines = [line for line in (out.stderr or out.stdout or "").strip().splitlines() if line.strip()]
+    return False, f"exit code {out.returncode}" + (f", {lines[-1][:160]}" if lines else "")
 
 
 def check_cuda() -> str:

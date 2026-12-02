@@ -274,22 +274,6 @@ def pyvista_lazy_modules() -> list[str]:
     return sorted(f"vtkmodules.{n}" for n in names if str(n).startswith("vtk"))
 
 
-def opengl_available() -> bool:
-    """True when VTK can open an OpenGL 3.2 context off screen here (False on a machine without a GPU driver,
-    such as the GitHub Windows runners, where rendering would fail or crash)."""
-    try:
-        import vtkmodules.vtkRenderingOpenGL2  # noqa: F401  (registers the OpenGL render window)
-        from vtkmodules.vtkRenderingCore import vtkRenderWindow
-
-        window = vtkRenderWindow()
-        window.SetOffScreenRendering(1)
-        ok = bool(window.SupportsOpenGL())
-        window.Finalize()
-        return ok
-    except Exception:
-        return False
-
-
 def missing_vtk_modules() -> list[str]:
     """The modules of :func:`pyvista_lazy_modules` that cannot be imported here."""
     import importlib

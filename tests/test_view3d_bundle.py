@@ -55,12 +55,26 @@ def test_the_self_test_renders_when_everything_is_there():
     assert "off-screen render ok" in text and "VTK modules" in text
 
 
-def test_without_opengl_the_render_is_skipped_not_failed(monkeypatch):
-    """A build server without a GPU (the GitHub Windows runners) cannot render; the modules are what a bundle
-    can get wrong, and the self-test still checks them all."""
-    monkeypatch.setattr(view3d_scene, "opengl_available", lambda: False)
+def test_without_opengl_the_render_is_reported_not_failed(monkeypatch):
+    """A build server without a GPU (the GitHub Windows runners) cannot render, and VTK crashes there: the render
+    runs in a child process, and its failure is reported; the modules are still all checked."""
+    monkeypatch.setattr(self_test, "render_in_child", lambda: (False, "exit code 3221225477"))
     text = self_test.check_view3d()
-    assert "render not tried" in text and "VTK modules present" in text
+    assert "no off-screen render on this machine" in text and "3221225477" in text and "VTK modules present" in text
+
+
+def test_the_render_probe_runs_as_a_child():
+    rendered, detail = self_test.render_in_child()
+    assert rendered, detail  # this machine has OpenGL (the test above covers one without)
+    assert self_test._render_command()[-1] == self_test.RENDER_PROBE
+
+
+def test_a_child_that_crashes_is_not_the_self_test(monkeypatch):
+    import sys
+
+    monkeypatch.setattr(self_test, "_render_command", lambda: [sys.executable, "-c", "import os; os._exit(3221225477 % 256)"])
+    rendered, detail = self_test.render_in_child()
+    assert not rendered and "exit code" in detail
 
 
 def test_the_spec_probe_needs_no_render_and_collects_the_lazy_modules():
