@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "al-dvc"
-version = "1.3.0"
+version = "1.4.0"
 description = "pyALDVC: Augmented Lagrangian Digital Volume Correlation in Python: 3-D displacement and strain from micro-CT, confocal and other volume scans"
 readme = "README.md"
 requires-python = ">=3.10"
