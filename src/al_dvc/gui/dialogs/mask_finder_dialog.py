@@ -179,7 +179,6 @@ class MaskFinderDialog(QDialog):
         self.scale.setFixedWidth(100)
         self.scale.setEnabled(False)
         self._scale_unit = QLabel()
-        self.normalise = QCheckBox()
         self._btn_find = QPushButton()
         self._progress = QProgressBar()
         self._progress.setRange(0, 1000)
@@ -343,7 +342,9 @@ class MaskFinderDialog(QDialog):
         return TextureMaskParams(
             scale=None if automatic else float(self.scale.value()),
             sensitivity=self.sensitivity.value() / 100.0,
-            normalise_slices=self.normalise.isChecked(),
+            # always evened out: a confocal stack that darkens with depth needs it, a CT scan loses next to nothing
+            # (benchmark: collagen Dice 0.04 -> 0.82, CT cylinder 0.90 -> 0.86, five other volumes unchanged)
+            normalise_slices=True,
             multiscale=automatic,  # automatic searches every size; a size typed in is searched alone
         )
 
@@ -616,7 +617,6 @@ class MaskFinderDialog(QDialog):
         self.advanced.add_layout(scale_row)
         self._scale_note = self._note()
         self.advanced.add_widget(self._scale_note)
-        self.advanced.add_widget(self.normalise)
         lay.addWidget(self.advanced)
         self._btn_find.setProperty("class", "btn-primary")
         self._btn_find.setMinimumHeight(30)
@@ -941,10 +941,6 @@ class MaskFinderDialog(QDialog):
                 "Size of the neighbourhood the texture is judged in: several speckle spacings. A region smaller than "
                 "this cannot be told from the gaps between speckles"
             )
-        )
-        self.normalise.setText(self.tr("Even out the brightness of the slices"))
-        self.normalise.setToolTip(
-            self.tr("For confocal stacks that get darker with depth: each slice is scaled before the search. Leave off for CT")
         )
         self._btn_find.setText(self.tr("Cancel") if self._finder.running() else self.tr("Find regions"))
         self.table.setHorizontalHeaderLabels([self.tr("Exclude"), self.tr("#"), self.tr("Size"), self.tr("Kind")])

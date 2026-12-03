@@ -261,7 +261,7 @@ def test_the_window_lists_toggles_and_applies(window, phantom):
     tools._btn["auto"].click()
     dialog = tools._finder_dialog
     assert dialog is not None and dialog.isVisible() and not dialog._btn_apply.isEnabled()
-    assert dialog.params() == TextureMaskParams()
+    assert dialog.params() == TextureMaskParams(normalise_slices=True)  # the window always evens out the slices
     dialog._btn_find.click()
     assert state.finder.running() and dialog._btn_find.text() == "Cancel"
     _wait(lambda: not state.finder.running())

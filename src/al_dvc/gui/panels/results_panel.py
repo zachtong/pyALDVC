@@ -371,7 +371,7 @@ class ResultsPanel(QWidget):
             if sf is not None:
                 cut = np.asarray(sf)[np.isfinite(sf) & (np.asarray(sf) < 1.0)]
                 lines.append(
-                    self.tr("  split at boundaries: {n} subsets cut, median {p} % of their voxels kept").format(
+                    self.tr("  window splitting: {n} subsets cut, median {p} % of their voxels kept").format(
                         n=int(cut.size), p=f"{100 * float(np.median(cut)):.0f}" if cut.size else "-"
                     )
                 )

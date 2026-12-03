@@ -143,3 +143,24 @@ def test_param_panel_locks_and_unlocks_the_subset_axes(qapp):
     assert not panel.winsize_lock.isChecked()
     assert [w.value() for w in panel.winsize_axes] == [17, 25, 33]
     window.close()
+
+
+def test_window_splitting_is_in_the_subset_section_and_on(qapp):
+    """It decides what a subset at a hole or crack correlates: in plain sight, not under Advanced, and on by default."""
+    from PySide6.QtWidgets import QApplication
+
+    from al_dvc.core.config import para_from_dict
+    from al_dvc.gui.app import MainWindow
+
+    window = MainWindow()
+    panel = window.param_panel
+    subset, advanced = panel.sections["subset"], panel.sections["advanced"]
+    assert subset.isAncestorOf(panel.subset_split) and not advanced.isAncestorOf(panel.subset_split)
+    assert panel.labels["subset_split"].text() == "Window splitting"
+    assert panel.subset_split.isChecked() and window.state.para.subset_split
+    panel.subset_split.setChecked(False)
+    QApplication.processEvents()
+    assert not window.state.para.subset_split
+    assert para_from_dict({}).subset_split  # settings saved without it open with it on
+    window.state.dirty = False
+    window.close()

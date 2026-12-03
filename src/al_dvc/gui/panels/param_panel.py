@@ -70,6 +70,9 @@ class ParamPanel(QWidget):
         winstep_row.addSpacing(4)
         winstep_row.addWidget(self.winstepsize_lock)
         self.search_radius = spin(1, 128, 1)
+        # window splitting: in the subset section, not under Advanced: it decides what a subset at a hole or crack
+        # correlates, and is on by default (DVCPara.subset_split)
+        self.subset_split = QCheckBox()
         self.init_method = self._choice("init")
         self.interp = self._choice("interp")
         self._add_section(
@@ -81,6 +84,7 @@ class ParamPanel(QWidget):
                 ("search_radius", self.search_radius),
                 ("init_method", self.init_method),
                 ("interp", self.interp),
+                ("subset_split", self.subset_split),
             ],
         )
 
@@ -155,7 +159,6 @@ class ParamPanel(QWidget):
         self.init_outlier = dspin(0.0, 20.0, 2)
         self.hessian_cond = dspin(1.0, 1e15, 0)
         self.min_valid_ratio = dspin(0.05, 1.0, 2)
-        self.subset_split = QCheckBox()
         self.noise_hessian = QCheckBox()  # an acceleration with a condition (see its tooltip): off by default
         self.checkpoint = QCheckBox()
         self.checkpoint.setChecked(bool(state.write_checkpoints))
@@ -178,7 +181,6 @@ class ParamPanel(QWidget):
                 ("init_outlier", self.init_outlier),
                 ("hessian_cond", self.hessian_cond),
                 ("min_valid_ratio", self.min_valid_ratio),
-                ("subset_split", self.subset_split),
                 ("noise_hessian", self.noise_hessian),
             ],
             expanded=False,
@@ -351,7 +353,7 @@ class ParamPanel(QWidget):
             self.init_outlier.setValue(float(p.init_outlier_threshold))
             self.hessian_cond.setValue(float(p.hessian_cond_max))
             self.min_valid_ratio.setValue(float(p.min_valid_ratio))
-            self.subset_split.setChecked(bool(getattr(p, "subset_split", False)))
+            self.subset_split.setChecked(bool(getattr(p, "subset_split", True)))
             self.noise_hessian.setChecked(bool(getattr(p, "icgn_noise_hessian", False)))
             self.checkpoint.setChecked(bool(self._state.write_checkpoints))
         finally:
@@ -438,7 +440,7 @@ class ParamPanel(QWidget):
             "hessian_cond": self.tr("Max Hessian condition"),
             "min_valid_ratio": self.tr("Min valid subset fraction"),
             "noise_hessian": self.tr("Noise-corrected steps"),
-            "subset_split": self.tr("Split at boundaries"),
+            "subset_split": self.tr("Window splitting"),
         }
         for key, label in self.labels.items():
             label.setText(texts[key])
@@ -507,9 +509,10 @@ class ParamPanel(QWidget):
             "hessian_cond": self.tr("Subsets whose Hessian is worse conditioned than this are skipped (no texture)."),
             "min_valid_ratio": self.tr("Minimum fraction of a subset inside the region of interest for the node to be solved."),
             "subset_split": self.tr(
-                "A subset that touches a hole, the region edge or a crack keeps only the part connected to its centre, and "
-                "the node grid is cut there too, so nothing reaches across a boundary. Without a region of interest nothing "
-                "is split. Off: the whole in-mask subset is used and the grid stays connected."
+                "On (recommended): a subset that touches a hole, the region edge or a crack keeps only the part connected to "
+                "its centre, and the node grid is cut there too, so nothing reaches across a boundary. Off: every in-mask voxel "
+                "of the subset is used, including material on the far side of a hole or crack, and the grid stays connected. "
+                "Needs a region of interest (a mask); without one nothing is split."
             ),
         }
         tips["noise_hessian"] = self.tr(

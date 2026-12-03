@@ -6,6 +6,18 @@ All notable changes to pyALDVC are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-02
+
+### Changed
+- **"Split at boundaries" is now "Window splitting", in the Subset & search section.** It decides what a
+  subset at a hole, a crack or the region edge correlates, and was easy to miss under the folded
+  *Advanced* section. It is on by default, as before; the tooltip says what *off* does (every in-mask
+  voxel of the subset is used, material on the far side of a hole or crack included).
+- **The automatic mask always evens out the brightness of the slices;** the check box is gone. Without it a
+  confocal stack that darkens with depth gave a void Dice of 0.04 and left out 21 % of the material; with it,
+  0.82 and 0.15 %. On CT scans it changes next to nothing (five volumes identical, one 0.90 -> 0.86). Scripts
+  keep `TextureMaskParams(normalise_slices=...)`.
+
 ## [1.4.0] - 2026-12-02
 
 ### Added

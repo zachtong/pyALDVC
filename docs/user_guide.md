@@ -91,8 +91,8 @@ the *Apply* step stays at the bottom.
      from the smallest the texture allows up to the scale at which the
      material is even (see below). A size typed in is searched alone, and
      regions much smaller than it are not found.
-   - *Even out the brightness of the slices*: for confocal stacks that get
-     darker with depth. Leave it off for CT.
+   - A confocal stack that gets darker with depth is evened out slice by
+     slice before the search, always: it costs a CT scan next to nothing.
    - Thin cracks are not found at any size: draw them with the shape tools.
 2. *Check.* The regions are drawn on the slices, red when they will be left
    out and amber when they are kept; a click on one (or its tick in the list)
@@ -153,7 +153,7 @@ suggested ones.
 speckled block with a crack that stops at a front,
 two pores and a per-frame region of interest, plus the exact displacement of every frame. Load the
 four files of `volumes/` and the matching masks, run with subset 32 and step 8, and compare a run
-with "Split at boundaries" on and off: the displacement next to the crack changes, the far field does
+with "Window splitting" (subset section, on by default) on and off: the displacement next to the crack changes, the far field does
 not. The folder's own `README.md` says how to evaluate the truth.
 
 ## 2. Choosing parameters

@@ -244,7 +244,7 @@ the matching frame: 1 = material, 0 = crack or pore. Grey values are uint16.
 2. For every frame, *Load mask...* in the region-of-interest panel and pick the matching file in
    `masks/`. (A single mask also works: load `mask_00.tif` and press *Copy to all frames*.)
 3. Parameters: subset 32, step 8 is a good start; the texture analysis suggests its own.
-4. Run. "Split at boundaries" is on by default.
+4. Run. "Window splitting" (subset section) is on by default.
 
 To see what the splitting does, run once with the check box on and once with it off, and look at the
 displacement next to the crack: with it off the two faces are averaged together and the jump is
